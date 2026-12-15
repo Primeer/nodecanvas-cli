@@ -11,7 +11,7 @@ from typing import List, Optional, Tuple
 
 from .bindings import check_task
 from .model import NESTED_KEYS, Graph, walk
-from .schema import bare_name, short_generic, simple_name
+from .schema import bare_name, short_generic, simple_name, variable_value_type
 from .typerel import (
     ERROR,
     INFO,
@@ -290,10 +290,10 @@ def _stored_type_issue(
 ) -> Optional[Issue]:
     """A mapping keeps the type of the subgraph's variable as of when it was made: `_type` does not follow a later
     change of that type until the node is drawn in the editor, and NodeCanvas converts values to it meanwhile."""
-    from .bindings import _target, var_type
+    from .bindings import _target
 
     m = node["_variablesMap"][index]
-    stored, actual = m.get("_type"), var_type(sv)
+    stored, actual = m.get("_type"), variable_value_type(sv)
     if not stored or not actual or not (m.get("_canRead") or m.get("_canWrite")):
         return None
     level = stored_type_severity(ws.schema, stored, actual)
@@ -314,7 +314,6 @@ def _stored_type_issue(
 
 
 def _variable_contracts(ws, g: Graph, name: str) -> List[Issue]:
-    from .bindings import var_type
     from .refs import variable_usage
 
     out: List[Issue] = []
@@ -357,7 +356,7 @@ def _variable_contracts(ws, g: Graph, name: str) -> List[Issue]:
                 # an input the subgraph only reads, with no default value of its own: nobody provides it
                 from .bindings import is_reference_type
 
-                vt = var_type(sv)
+                vt = variable_value_type(sv)
                 if (
                     sub_modes.get(sv.get("_id")) == "r"
                     and "_value" not in sv
@@ -387,10 +386,9 @@ def _variable_contracts(ws, g: Graph, name: str) -> List[Issue]:
 
 def _mapping_issue(ws, sub: Graph, sname: str, sv: dict, pv: dict, m: dict) -> Optional[Tuple[str, str]]:
     """The worse direction of one mapping: a value passed in (parent -> subgraph) and one read back."""
-    from .bindings import var_type
     from .views import var_type as shown_type
 
-    st, pt = var_type(sv), var_type(pv)
+    st, pt = variable_value_type(sv), variable_value_type(pv)
     if not st or not pt:
         return None
     flows = []
@@ -417,7 +415,6 @@ def _mapping_issue(ws, sub: Graph, sname: str, sv: dict, pv: dict, m: dict) -> O
 def _bound_param_issues(ws, g: Graph, name: str, external) -> List[Issue]:
     """Parameters of tasks and nodes against the variables bound to them, with generic types substituted:
     ``SetVariable<A.Pawn>`` holding a variable of ``B.Pawn``. Reflection arguments are ``check_task``'s."""
-    from .bindings import var_type as value_type
     from .typedwalk import bound_params, is_write_field
 
     out: List[Issue] = []
@@ -430,7 +427,7 @@ def _bound_param_issues(ws, g: Graph, name: str, external) -> List[Issue]:
             if var is None:
                 ext = external().get((d["_targetVariableID"], d.get("_name")))
                 var = ext.var if ext is not None else None
-            vt = value_type(var) if var is not None else None
+            vt = variable_value_type(var) if var is not None else None
             if not vt:
                 continue
             write = is_write_field(p.field, p.owner_type)

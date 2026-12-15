@@ -12,7 +12,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from . import fsjson
 from .lint import ERROR, lint_graph
 from .model import Graph, walk
-from .schema import simple_name
+from .schema import simple_name, variable_value_type
 from .views import render_graph
 
 
@@ -271,7 +271,7 @@ def retarget(
     force_all: bool = False,
     skipped: Optional[List[str]] = None,
 ) -> Dict[str, int]:
-    from .bindings import _retarget_fix, assignable, var_type, ws_full
+    from .bindings import _retarget_fix, assignable, ws_full
     from .ops import OpError, apply_ops
 
     if "." not in target.strip(".") or target.endswith("."):
@@ -305,8 +305,8 @@ def retarget(
                             if isinstance(p, dict) and p.get("_targetVariableID")
                             else None
                         )
-                        if var is not None and not assignable(ws.schema, var_type(var), new_full[k]):
-                            got = simple_name(var_type(var) or "?")
+                        if var is not None and not assignable(ws.schema, variable_value_type(var), new_full[k]):
+                            got = simple_name(variable_value_type(var) or "?")
                             bad = f"argument {k + 1} is ${var['_name']} ({got}), not {to[k]}"
                             break
                     if bad:

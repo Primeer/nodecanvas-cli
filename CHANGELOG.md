@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.5.1 — 2026-12-15
+
+- Fixed: subgraph `map` preserves closed generic types such as `List<Pawn>` and
+  `Dictionary<string, List<Pawn>>`, including the assembly qualifiers of their arguments.
+
 ## 0.5.0 — 2026-11-17
 
 - Fixed: `show --expand` opened the wrong graph from the second nesting level on (e.g. a SubTree inside a BT

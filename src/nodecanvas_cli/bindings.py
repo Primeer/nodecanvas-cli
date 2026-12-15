@@ -6,7 +6,7 @@ import copy
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .model import Graph
-from .schema import generic_args, simple_name
+from .schema import simple_name, variable_value_type
 from .typerel import REASONS, UNITY_VALUE_TYPES, is_assignable, relation, severity
 
 PRIMITIVES = {
@@ -25,14 +25,6 @@ PRIMITIVES = {
 
 def _strip(t: str) -> str:
     return t.split(",")[0].strip() if "[[" not in t else t
-
-
-def var_type(var: dict) -> Optional[str]:
-    t = var.get("$type", "")
-    if "MissingVariableType" in t:
-        t = var.get("_missingType", "")
-    args = generic_args(t)
-    return _strip(args[0]) if args else None
 
 
 def is_reference_type(schema, type_name: str) -> bool:
@@ -97,7 +89,7 @@ def check_task(ws, g: Graph, owner: dict, path: Tuple, task: dict) -> Iterable[T
         if not isinstance(p, dict) or not p.get("_targetVariableID") or k >= len(sig) or k in mismatch:
             continue
         var = g.var_by_id(p["_targetVariableID"])
-        vt = var_type(var) if var is not None else None
+        vt = variable_value_type(var) if var is not None else None
         pt = _strip(sig[k])
         if not vt:
             continue
@@ -124,7 +116,9 @@ def check_task(ws, g: Graph, owner: dict, path: Tuple, task: dict) -> Iterable[T
         t = p.get("_type") or (sig[k] if k < len(sig) else None)
         if not t or not is_reference_type(schema, t):
             continue
-        cands = _scoped_candidates(g, owner, [v for v in g.variables.values() if assignable(schema, var_type(v), t)])
+        cands = _scoped_candidates(
+            g, owner, [v for v in g.variables.values() if assignable(schema, variable_value_type(v), t)]
+        )
         where = f"argument {k + 1} of {label}"
         if cands:
             best = cands[0]
@@ -151,7 +145,7 @@ def check_task(ws, g: Graph, owner: dict, path: Tuple, task: dict) -> Iterable[T
         and agent.get("_type")
         and not (agent.get("_name") or agent.get("_targetVariableID") or "_value" in agent)
     ):
-        cands = [v for v in g.variables.values() if assignable(schema, var_type(v), agent["_type"])]
+        cands = [v for v in g.variables.values() if assignable(schema, variable_value_type(v), agent["_type"])]
         hint = f"; did you mean {', '.join('$' + v.get('_name', '?') for v in cands[:3])}?" if cands else ""
         yield ("warning", "null-agent", f"{label} overrides the agent with an empty variable{hint}", None)
 
@@ -258,7 +252,9 @@ def _fitting_overload(
     actual = []
     for k, p in enumerate(params):
         var = g.var_by_id(p.get("_targetVariableID")) if isinstance(p, dict) and p.get("_targetVariableID") else None
-        actual.append(var_type(var) if var is not None else (p.get("_type") if isinstance(p, dict) else None))
+        actual.append(
+            variable_value_type(var) if var is not None else (p.get("_type") if isinstance(p, dict) else None)
+        )
     fits = []
     for o in schema.overloads(type_name, member, len(params)):
         decl = schema.find(type_name)

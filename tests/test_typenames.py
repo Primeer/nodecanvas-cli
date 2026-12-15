@@ -14,3 +14,11 @@ def test_unity_types_get_their_module(project):
     assert t.full("List<Rigidbody>").endswith(
         "[[UnityEngine.Rigidbody, UnityEngine.PhysicsModule, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null]]"
     )
+
+
+def test_full_preserves_arguments_of_a_serialized_custom_generic(project):
+    (project / "Assets/Game/Box.cs").write_text("namespace Demo { public class Box<T> { } }")
+    ws = Workspace(project)
+    closed = "Demo.Box`1[[System.String, mscorlib, Version=4.0.0.0]]"
+    assert ws.schema.find(closed).full_name == "Demo.Box`1"
+    assert ws.types.full(closed + ", Assembly-CSharp, Version=0.0.0.0") == closed

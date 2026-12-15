@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .csharp import ClassDecl, FieldDecl
 from .model import NESTED_KEYS, Graph
 from .render import UNITY_OBJECT_BASES, _bb_inner
-from .schema import generic_args, simple_name
+from .schema import simple_name, variable_value_type
 from .typenames import ALIASES, TypeNameError
 from .typerel import Rel, is_assignable, relation
 
@@ -232,7 +232,7 @@ class Builder:
         if isinstance(v, str) and v.startswith("$"):
             var = self.var(v)
             return {
-                "_type": self._var_value_type(var) or "UnityEngine.Component",
+                "_type": variable_value_type(var) or "UnityEngine.Component",
                 "_name": var["_name"],
                 "_targetVariableID": var["_id"],
             }
@@ -276,13 +276,6 @@ class Builder:
             where = "on a GlobalBlackboard" if "/" in name else f"in {self.g.name} or its owners' blackboards"
             raise BuildError(f"no blackboard variable ${name} {where} (add it with var-add)")
         return v
-
-    def _var_value_type(self, var: dict) -> Optional[str]:
-        t = var.get("$type", "")
-        if "MissingVariableType" in t:
-            t = var.get("_missingType", "")
-        args = generic_args(t)
-        return args[0] if args else None
 
     def value(self, v: Any, ftype: Optional[str], ctx: Optional[ClassDecl], field_name: str = "") -> Any:
         if isinstance(v, Raw):
@@ -335,9 +328,9 @@ class Builder:
                 return out
             var = self.var(v)
             if boxed and not inner:
-                vt = self._var_value_type(var)
+                vt = variable_value_type(var)
                 if vt:
-                    out["_type"] = vt if "[[" in vt else _first_part(vt)
+                    out["_type"] = vt
             out["_name"] = var["_name"]
             out["_targetVariableID"] = var["_id"]
             return out
@@ -461,17 +454,10 @@ class Builder:
                 entry["_canRead"] = True
             if direction in ("<-", "<->"):
                 entry["_canWrite"] = True
-            from .schema import generic_args
-
-            vt = (generic_args(sv.get("$type", "")) or [None])[0]
-            entry["_type"] = vt.split(",")[0] if vt and "[[" not in vt else vt
-            entry.update(
-                {
-                    k: v
-                    for k, v in self.bbparam(spec, vt.split(",")[0] if vt else None, None, boxed=True).items()
-                    if k != "_type"
-                }
-            )
+            vt = variable_value_type(sv)
+            entry["_type"] = vt
+            parameter = self.bbparam(spec, vt, None, boxed=True)
+            entry.update({k: v for k, v in parameter.items() if k != "_type"})
             out.append(entry)
         return out
 
@@ -644,7 +630,7 @@ class Builder:
             from .owners import find_external_var
 
             var = self.g.var_by_name(arg[1:]) or find_external_var(self.ws, self.g, arg[1:])
-            vt = self._var_value_type(var) if var else None
+            vt = variable_value_type(var) if var else None
             if vt is None:
                 return False
             want = self.types.full(ptype, ctx)
@@ -675,10 +661,6 @@ class Builder:
             var["_isPublic"] = True
         var["$type"] = f"NodeCanvas.Framework.Variable`1[[{qualified}]]"
         return var
-
-
-def _first_part(qualified: str) -> str:
-    return qualified.split(",")[0].strip()
 
 
 def _is_default(v: Any) -> bool:

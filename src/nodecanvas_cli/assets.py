@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from . import fsjson
 from .container import ObjectRef, UnityFile
 from .model import BT, DT, FSM, Graph, walk
-from .schema import generic_args, simple_name
+from .schema import simple_name, variable_value_type
 from .typedwalk import is_write_field, node_ref_slots, prune_refs, variable_ref_slots
 from .views import render_graph
 from .yamlscalar import encode
@@ -403,13 +403,12 @@ def cmd_extract(ws, a) -> int:
     order = [v.get("_id") for v in g.variables.values()]
     for vid, mode in sorted(usage.items(), key=lambda kv: order.index(kv[0]) if kv[0] in order else len(order)):
         v = g.var_by_id(vid)
-        vt = generic_args(v.get("$type", "")) or [None]
         entry = {"_targetSubGraphVariableID": vid}
         if "w" in mode:
             entry["_canRead"] = True
         if "r" in mode or "w" not in mode:
             entry["_canWrite"] = True
-        entry["_type"] = vt[0].split(",")[0].strip() if vt[0] and "[[" not in vt[0] else vt[0]
+        entry["_type"] = variable_value_type(v)
         entry["_name"] = v["_name"]
         entry["_targetVariableID"] = vid
         mapping.append(entry)

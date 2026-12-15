@@ -14,6 +14,7 @@ from typing import Dict, List, Optional
 
 from .csharp import ClassDecl
 from .model import walk
+from .schema import strip_assembly
 
 ALIASES = {
     "bool": "System.Boolean",
@@ -205,6 +206,8 @@ class TypeNames:
 
     def full(self, text: str, ctx: Optional[ClassDecl] = None) -> str:
         """CLR full name (generic arguments assembly-qualified, as FullSerializer writes ``$type``)."""
+        if "`" in text and "[[" in text:
+            return strip_assembly(text)
         t = re.sub(r"\s+", "", text)
         if t in ALIASES:
             return ALIASES[t]

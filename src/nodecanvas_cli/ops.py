@@ -20,7 +20,7 @@ from .layout import Layouter
 from .lint import ERROR, lint_graph
 from .model import NESTED_KEYS, Graph, GraphError, walk
 from .nodesize import Size, workspace_sizes
-from .schema import bare_name, simple_name
+from .schema import bare_name, simple_name, variable_value_type
 from .typedwalk import prune_refs
 from .typenames import ALIASES
 from .views import render_graph
@@ -494,11 +494,10 @@ class Editor:
 
     def _var_retype(self, var: dict, type_text: str, value_given: bool) -> None:
         """Change a variable's type in place: its id, and so every reference to it, stays."""
-        from .bindings import var_type
         from .typedwalk import variable_ref_slots
 
         name = var.get("_name", "?")
-        old = var_type(var)
+        old = variable_value_type(var)
         new = self.b.user_type(type_text)
         qualified = self.b.types.assembly_qualified(new)
         new_type = f"NodeCanvas.Framework.Variable`1[[{qualified}]]"

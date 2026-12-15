@@ -65,14 +65,24 @@ def generic_args(type_name: str) -> List[str]:
         elif ch == "]":
             depth -= 1
             if depth == 0:
-                args.append(_strip_assembly("".join(cur)))
+                args.append(strip_assembly("".join(cur)))
                 continue
         if depth >= 1:
             cur.append(ch)
     return args
 
 
-def _strip_assembly(qualified: str) -> str:
+def variable_value_type(var: dict) -> Optional[str]:
+    """Value type stored in a blackboard Variable<T>, including recoverable wrappers."""
+    wrapper = var.get("$type", "")
+    if "MissingVariableType" in wrapper:
+        wrapper = var.get("_missingType", "")
+    args = generic_args(wrapper)
+    return args[0] if args else None
+
+
+def strip_assembly(qualified: str) -> str:
+    """Drop the outer assembly qualifier and keep those on generic arguments."""
     depth = 0
     for k, ch in enumerate(qualified):
         if ch == "[":
@@ -88,7 +98,7 @@ def bare_name(t: str) -> str:
     """Full type name without assembly qualifiers, also inside generic arguments."""
     args = generic_args(t)
     if not args:
-        return _strip_assembly(t)
+        return strip_assembly(t)
     return t[: t.find("[")] + "[" + ",".join(f"[{bare_name(a)}]" for a in args) + "]"
 
 
@@ -368,7 +378,7 @@ class Schema:
     def display(self, type_name: str) -> str:
         """A readable name that does not mislead: ``SetVariable<Pawn>``, with the full name of every part
         whose short name is shared by several types of the project."""
-        t = _strip_assembly(type_name) if "[" not in type_name.split("`")[0] else type_name
+        t = strip_assembly(type_name) if "[" not in type_name.split("`")[0] else type_name
         key = _type_key(t)
         args = generic_args(t)
         base = simple_name(key)
@@ -509,7 +519,7 @@ class Schema:
         return type_name
 
     def _resolve(self, type_name: str, by_name: bool, renamed: list) -> bool:
-        base = _strip_assembly(type_name) if "[" not in type_name.split("`")[0] else type_name
+        base = strip_assembly(type_name) if "[" not in type_name.split("`")[0] else type_name
         key = _type_key(base)
         if not key.startswith(("System.", "UnityEngine.", "Unity.")):
             if key.startswith(("NodeCanvas.", "ParadoxNotion.")) and not self.has_nodecanvas:

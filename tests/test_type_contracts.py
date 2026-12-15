@@ -228,6 +228,38 @@ def test_mapping_between_two_pawns_is_an_error_with_full_names(ncg, pawns):
     assert issue["severity"] == "error"
 
 
+@pytest.mark.parametrize("type_text", ["List<Demo.Arena.Pawn>", "Dictionary<string,List<Demo.Arena.Pawn>>"])
+def test_mapping_preserves_closed_generic_type(ncg, pawns, type_text):
+    from nodecanvas_cli.workspace import Workspace
+
+    ops = _with_sub_var(ncg, pawns, type_text, type_text, "<->")
+    code, _, err = _apply(ncg, pawns, "Bot_BT", ops)
+    assert code == 0, err
+
+    ws = Workspace(pawns)
+    sub_var = ws.graph("Sub_BT").var_by_name("Target2")
+    parent = ws.graph("Bot_BT")
+    assert parent.node("8")["_variablesMap"] == [
+        {
+            "_targetSubGraphVariableID": sub_var["_id"],
+            "_type": ws.types.user(type_text),
+            "_canRead": True,
+            "_canWrite": True,
+            "_name": "Parent2",
+            "_targetVariableID": parent.var_by_name("Parent2")["_id"],
+        }
+    ]
+    assert not {i["code"] for i in _lint(ncg, "Bot_BT")} & {"stale-mapping-type", "mapping-type-mismatch"}
+
+
+def test_mapping_between_lists_of_different_pawns_is_an_error(ncg, pawns):
+    ops = _with_sub_var(ncg, pawns, "List<Demo.Arena.Pawn>", "List<Demo.Meta.Pawn>")
+    code, out, err = _apply(ncg, pawns, "Bot_BT", ops)
+    assert code == 1 and "not saved" in err
+    assert "mapping-type-mismatch" in out
+    assert "List<Demo.Arena.Pawn>" in out and "List<Demo.Meta.Pawn>" in out
+
+
 def test_mapping_of_unrelated_components_with_different_names_warns(ncg, pawns):
     ops = _with_sub_var(ncg, pawns, "Demo.Arena.Health", "Demo.Arena.Pawn")
     assert _apply(ncg, pawns, "Bot_BT", ops)[0] == 0
