@@ -13,6 +13,7 @@ PUBLIC = {
     "CHANGELOG.md",
     "pyproject.toml",
     "PKG-INFO",
+    ".claude-plugin/icon.png",
     ".claude-plugin/marketplace.json",
     ".claude-plugin/plugin.json",
     "bin/nodecanvas-cli",

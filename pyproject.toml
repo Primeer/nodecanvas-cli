@@ -56,6 +56,7 @@ include = [
     "/tests/snapshots/*.txt",
     "/scripts/*.py",
     "/bin/nodecanvas-cli",
+    "/.claude-plugin/icon.png",
     "/.claude-plugin/marketplace.json",
     "/.claude-plugin/plugin.json",
     "/skills/nodecanvas-cli/SKILL.md",
