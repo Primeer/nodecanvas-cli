@@ -224,3 +224,19 @@ def test_rename_type_reaches_missing_wrappers(ncg, project):
     assert run(ncg, "rename-type", "Demo.Game.Teleport", "Demo.Game.Blink")[0] == 0
     _, out, _ = ncg("lint", "Broken_BT", "--json", "--min", "info")
     assert ("#6", "recoverable-missing") in {(i["at"], i["code"]) for i in json.loads(out)}
+
+
+def test_rename_type_only_updates_serialized_type_references(ncg, project):
+    from nodecanvas_cli.workspace import Workspace
+
+    ws = Workspace(project)
+    g = ws.graph("Bot_BT")
+    g.nodes[0]["_comment"] = "Type Demo.Game.Unit is a useful name"
+    g.nodes[1]["_name"] = "Demo.Game.Unit"
+    ws.save(g)
+    code, out, err = ncg("refactor", "rename-type", "Demo.Game.Unit", "Demo.Game.Creature", "--force")
+    assert code == 0, err
+    fresh = Workspace(project).graph("Bot_BT")
+    assert fresh.nodes[0]["_comment"] == g.nodes[0]["_comment"]
+    assert fresh.nodes[1]["_name"] == g.nodes[1]["_name"]
+    assert "Demo.Game.Creature" in fresh.variables["Target"]["$type"]

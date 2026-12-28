@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "nodecanvas-cli"
-version = "0.5.1"
+version = "0.6.0"
 description = "Read, query, lint and edit NodeCanvas graphs (Behaviour Trees, FSMs, Dialogue Trees) in Unity projects from the command line"
 readme = "README.md"
 license = "MIT"
@@ -40,10 +40,37 @@ mcp = ["mcp>=2.3; python_version >= '3.10'"]
 dev = ["pytest>=7", "mcp>=2.3; python_version >= '3.10'"]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["docs"]
+include = [
+    "/src/nodecanvas_cli/*.py",
+    "/src/nodecanvas_cli/*.cs.txt",
+    "/src/nodecanvas_cli/notation.txt",
+    "/tests/conftest.py",
+    "/tests/fixtures/generate.py",
+    "/tests/test_*.py",
+    "/tests/fixtures/project/Assets/**/*.cs",
+    "/tests/fixtures/project/Assets/**/*.asset",
+    "/tests/fixtures/project/Assets/**/*.prefab",
+    "/tests/fixtures/project/Assets/**/*.unity",
+    "/tests/fixtures/project/Assets/**/*.meta",
+    "/tests/fixtures/project/ProjectSettings/ProjectVersion.txt",
+    "/tests/snapshots/*.txt",
+    "/scripts/*.py",
+    "/bin/nodecanvas-cli",
+    "/.claude-plugin/marketplace.json",
+    "/.claude-plugin/plugin.json",
+    "/skills/nodecanvas-cli/SKILL.md",
+    "/skills/nodecanvas-cli/references/*.md",
+    "/skills/nodecanvas-cli/scripts/nodecanvas-cli",
+    "/CHANGELOG.md",
+]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/nodecanvas_cli"]
+sources = ["src"]
+include = [
+    "/src/nodecanvas_cli/*.py",
+    "/src/nodecanvas_cli/*.cs.txt",
+    "/src/nodecanvas_cli/notation.txt",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -53,4 +80,14 @@ line-length = 120
 target-version = "py39"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I"]
+select = ["E", "F", "W", "I", "B006"]
+
+[tool.mypy]
+python_version = "3.9"
+check_untyped_defs = true
+warn_unused_ignores = true
+
+# The core package and this check run without the optional MCP SDK.
+[[tool.mypy.overrides]]
+module = "mcp.*"
+ignore_missing_imports = true

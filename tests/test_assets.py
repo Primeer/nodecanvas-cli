@@ -25,6 +25,20 @@ def test_new_fsm_and_dialogue(ncg, project):
     assert "[FSM]" in ncg("show", "Fresh_FSM")[1] and "[DT]" in ncg("show", "Fresh_DT")[1]
 
 
+def test_new_uses_installed_serializer_version_instead_of_an_old_graph(ncg, project):
+    source = project / "Assets/Stubs/GraphSource.cs"
+    source.write_text(
+        "namespace NodeCanvas.Framework.Internal { public class GraphSource { "
+        "public const float FRAMEWORK_VERSION = 3.42f; } }"
+    )
+    assert ncg("new", "Assets/Graphs/New.asset", "--kind", "bt")[0] == 0
+    assert "_version: 3.42" in (project / "Assets/Graphs/New.asset").read_text()
+    source.write_text(source.read_text().replace("3.42f", "4.0f"))
+    code, _, err = ncg("new", "Assets/Graphs/Other.asset", "--kind", "fsm")
+    assert code and "4.0 is not supported" in err
+    assert not (project / "Assets/Graphs/Other.asset").exists()
+
+
 def test_extract_then_inline_restores_the_tree(ncg, project):
     original = strip_ids(ncg("show", "Bot_BT")[1])
     code, out, err = ncg("extract", "Bot_BT", "4", "Assets/Graphs/Strike_BT.asset", "--name", "Strike")
@@ -182,3 +196,71 @@ def test_object_ref_slots_follow_field_types(project):
     }
     slots = object_ref_slots(ws, g, node) + object_ref_slots(ws, g, task)
     assert sorted(h[k] for h, k in slots) == [3, 4]
+
+
+def test_copy_dialogue_rebinds_jump_to_the_copied_statement(ncg, project):
+    from nodecanvas_cli.workspace import Workspace
+
+    code, _, err = ncg("new", "Assets/Copy_DT.asset", "--kind", "dt", "--from", "Talk_DT:0")
+    assert code == 0, err
+    ws = Workspace(project)
+    src = ws.graph("Talk_DT")
+    dst = ws.graph("Copy_DT")
+    jump = dst.nodes[5]["_sourceNodeUID"]["_targetNodeUID"]
+    assert jump == dst.nodes[2].get("_UID") and jump != src.nodes[2]["_UID"]
+    assert "Jump → #2" in ncg("show", "Copy_DT")[1]
+    assert "jump-missing" not in ncg("dt", "lint", "Copy_DT")[1]
+
+
+def test_copy_fsm_includes_variables_used_only_by_transitions(ncg, project):
+    from nodecanvas_cli.workspace import Workspace
+
+    code, _, err = ncg("new", "Assets/Copy_FSM.asset", "--kind", "fsm", "--from", "Bot_FSM:0")
+    assert code == 0, err
+    g = Workspace(project).graph("Copy_FSM")
+    assert "Alert" in g.variables and g.variables["Alert"].get("_isPublic")
+    assert g.connections[0]["_condition"]["valueA"]["_targetVariableID"] == g.variables["Alert"]["_id"]
+
+
+def test_copy_rejects_other_graph_kind_and_orphan_jump(ncg, project):
+    for source, kind in (("Talk_DT:0", "fsm"), ("Talk_DT:5", "dt")):
+        code, _, err = ncg("new", "Assets/Bad.asset", "--kind", kind, "--from", source, "--force")
+        assert code == 1 and err.startswith("error:")
+        assert not (project / "Assets/Bad.asset").exists()
+
+
+def test_inline_keeps_disabled_edge_and_child_weight(ncg, project):
+    from nodecanvas_cli.workspace import Workspace
+
+    ws = Workspace(project)
+    g = ws.graph("Bot_BT")
+    g.connection(g.nodes[6], g.nodes[8])["_isDisabled"] = True
+    ws.save(g)
+    code, _, err = ncg("inline", "Bot_BT", "8")
+    assert code == 0, err
+    assert "[off] (w=3.0) #8" in ncg("show", "Bot_BT")[1]
+
+
+def test_extract_keeps_bidirectional_nested_mapping(ncg, project):
+    from nodecanvas_cli.workspace import Workspace
+
+    ws = Workspace(project)
+    g = ws.graph("Bot_BT")
+    g.nodes[8]["_variablesMap"][1]["_canWrite"] = True
+    ws.save(g)
+    code, _, err = ncg("extract", "Bot_BT", "8", "Assets/Inner_BT.asset")
+    assert code == 0, err
+    assert "Alert↔$Alert" in ncg("show", "Bot_BT")[1]
+
+
+def test_copy_dialogue_preserves_actor_parameters(ncg, project):
+    from nodecanvas_cli.workspace import Workspace
+
+    code, _, err = ncg("new", "Assets/Copy_DT.asset", "--kind", "dt", "--from", "Talk_DT:0")
+    assert code == 0, err
+    ws = Workspace(project)
+    assert (
+        ws.graph("Copy_DT").data["derivedData"]["actorParameters"]
+        == ws.graph("Talk_DT").data["derivedData"]["actorParameters"]
+    )
+    assert "unknown-actor" not in ncg("dt", "lint", "Copy_DT")[1]

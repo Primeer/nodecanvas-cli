@@ -238,7 +238,7 @@ def _relation_convert(a: str, b: str, ka: _Kind, kb: _Kind) -> Rel:
         return Rel.LOOKUP
     both_project = ka.decl is not None and kb.decl is not None
     if ka.kind == "component" and kb.kind == "component":
-        related = both_project and ka.decl.full_name in kb.known
+        related = ka.decl is not None and ka.decl.full_name in kb.known
         return Rel.UNRELATED if both_project and not related else Rel.LOOKUP
     vectors = {"UnityEngine.Vector2", "UnityEngine.Vector3", "UnityEngine.Quaternion"}
     if a in vectors and b in vectors and "UnityEngine.Vector3" in (a, b):
@@ -299,4 +299,4 @@ def stored_type_severity(schema, stored: str, actual: str) -> Optional[str]:
 
 def is_assignable(schema, src: Optional[str], dst: str) -> bool:
     """A variable of ``src`` can be passed as ``dst`` as it is: the same type or a subclass."""
-    return bool(src) and relation(schema, src, dst) in (Rel.SAME, Rel.ASSIGNABLE)
+    return src is not None and src != "" and relation(schema, src, dst) in (Rel.SAME, Rel.ASSIGNABLE)

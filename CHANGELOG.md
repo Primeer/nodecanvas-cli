@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+## 0.6.0 — 2026-12-28
+
+- Restricted the source distribution to public project files. CI and release builds now check both
+  archives for missing runtime resources and accidental inclusion of local databases or editor state.
+  Both plugin launchers now select the bundled entry point even when the Unity project contains
+  an unrelated Python module with the same name.
+- Added staged writes, stale-file checks and rollback on write failure across graphs, metadata and
+  dialogue files. Edits preserve untouched YAML, object references, jumps, connection order and weights.
+- Made incomplete scans visible on stderr and in `lint --json`. Project-wide refactors stop on unreadable
+  data. Duplicate GUIDs, wrong subgraph types and unresolved file IDs are diagnosed.
+- Indexed graph references and asset metadata for repeat queries. Reworked deep tree traversal, layout
+  and branch explanations to handle shared paths and long chains. Recursive deletion rebuilds the
+  graph index once and retains branches used by other parents.
+- Fixed variable labels in `refs`, `why` and expanded graphs. Blackboard variables now resolve
+  Unity objects from their own reference tables. Node specs preserve non-graph asset indices
+  and use paths when graph names are ambiguous.
+- Unified terminal and MCP command dispatch. Tool arguments stay separate from CLI flags, and writes
+  still require an explicit request. Added coverage for every MCP tool.
+- `verify --unity --changed` now includes graphs affected by C# edits. Verification detects lost
+  bindings and compilation failures even when the Editor has old assemblies loaded. It validates
+  isolated snapshots, protects unsaved edits and checks for concurrent file changes before
+  `--resave`. Each snapshot pairs graph data with the file's object reference table even when
+  Unity has reordered references or removed null slots. Only read-only checks retry across script reloads.
+- `layout --unity` and `calibrate --unity` can measure bound graphs in prefabs and open scenes.
+  They restore the current subgraph and selection, keep sizes in file order and reject partial
+  reports. Fixed width estimates and round trips for task lists serialized without `$type`.
+- Fixed false unreachable warnings for FSM branches entered from `AnyState` and other event nodes.
+  New graph assets use the project's NodeCanvas 3.x serializer version when available.
+- `lint` suggests a targeted `prune-mapping` operation for a missing subgraph variable. Exact owner
+  addresses in `owners.assigned_at_runtime` distinguish intentional runtime assignments from
+  unassigned GraphOwners.
+- Added `members --json` with declaring types, overloads and modifiers. Improved JSON, CSV,
+  reflection and operation validation.
+
 ## 0.5.1 — 2026-12-15
 
 - Fixed: subgraph `map` preserves closed generic types such as `List<Pawn>` and

@@ -12,7 +12,7 @@ import ast
 import operator
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 _KEYWORDS_BEFORE_PAREN = {
     "if",
@@ -121,7 +121,7 @@ class ClassDecl:
     fields: List[FieldDecl] = field(default_factory=list)
     properties: Dict[str, str] = field(default_factory=dict)  # name -> type
     methods: Dict[str, List[dict]] = field(default_factory=dict)  # name -> [{ret, params, mods}]
-    enum_members: List[Tuple[str, object]] = field(default_factory=list)
+    enum_members: List[Tuple[str, Union[str, int, None]]] = field(default_factory=list)
     is_abstract: bool = False
     usings: List[str] = field(default_factory=list)
     const_props: Dict[str, str] = field(default_factory=dict)  # property -> literal it always returns
@@ -334,7 +334,8 @@ def _split_attrs(header: str) -> Tuple[Dict[str, str], str]:
 
 
 def _split_top(s: str, sep: str, brackets: str = "(<[{", closers: str = ")>]}") -> List[str]:
-    parts, depth, cur = [], 0, []
+    parts, depth = [], 0
+    cur: List[str] = []
     for ch in s:
         if ch in brackets:
             depth += 1
@@ -468,16 +469,16 @@ def scan(src: str, filename: str = "") -> List[ClassDecl]:
     file_ns = None
 
     def namespace() -> str:
-        parts = [s[1] for s in stack if s[0] == "ns"]
+        parts = [value for _, value in stack if isinstance(value, str)]
         if file_ns:
             parts.insert(0, file_ns)
         return ".".join(parts)
 
     def outer_types() -> List[str]:
-        return [s[1].name for s in stack if s[0] == "type"]
+        return [value.name for _, value in stack if isinstance(value, ClassDecl)]
 
     def current_type() -> Optional[ClassDecl]:
-        return stack[-1][1] if stack and stack[-1][0] == "type" else None
+        return stack[-1][1] if stack and isinstance(stack[-1][1], ClassDecl) else None
 
     paren_depth = 0
     while i < n:
@@ -517,7 +518,7 @@ def scan(src: str, filename: str = "") -> List[ClassDecl]:
                         _, part = _split_attrs(part)
                         m = re.match(r"^\s*(@?\w+)\s*(?:=\s*(.+))?\s*$", part, re.S)
                         if m:
-                            val = None
+                            val: Union[str, int, None] = None
                             if m.group(2):
                                 raw = m.group(2).strip()
                                 try:
@@ -558,7 +559,7 @@ def scan(src: str, filename: str = "") -> List[ClassDecl]:
                         and not set(sm.group(1).split()) & {"private", "protected", "internal"}
                     ):
                         cls.setters.append(hm.group(1).lstrip("@"))
-                if is_init:
+                if is_init and cls is not None:
                     j = text.find(";", i)
                     j = n if j < 0 else j
                     _member(text[seg_start:j], lits, cls, ";")

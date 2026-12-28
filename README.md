@@ -59,7 +59,8 @@ vars: Self:Bot(pub)  Target:Unit  Alert:bool  Cool time:float  Speed:float
   YAML folding and FullSerializer's key order, so diffs stay minimal.
 - **verify --unity** — after editing, let the open Unity Editor import, deserialize and validate the graphs
   (through the [Unity CLI](https://docs.unity.com/) 1.0+ and the project's `com.unity.pipeline` package; 1.0 is
-  preferred, older packages are still driven through their `eval_file`) and report NodeCanvas errors, Missing types, broken reflection bindings and console messages.
+  preferred, older packages are still driven through their `eval_file`) and report NodeCanvas errors, Missing types,
+  dropped blackboard bindings and console messages. `--changed` includes graphs affected by C# edits.
 - Pure Python ≥ 3.9, no dependencies, no Unity required (except for `verify --unity`, `layout --unity` and `calibrate --unity`); the optional MCP
   server needs `nodecanvas-cli[mcp]`.
 
@@ -114,7 +115,7 @@ Run inside a Unity project (any subdirectory) or pass `--project <root>`.
 
 ```bash
 nodecanvas-cli list [--kind bt|fsm|dt]
-nodecanvas-cli show <graph> [--node N] [--depth D] [--expand]
+nodecanvas-cli show <graph> [--node N] [--depth D] [--expand] [--expand-depth N] [--positions]
 nodecanvas-cli vars <graph>
 nodecanvas-cli node <graph> <id>... [--raw]         # spec form accepted by apply (or raw JSON)
 nodecanvas-cli diff <graph> [--rev HEAD]            # compact view vs a git revision
@@ -128,7 +129,7 @@ nodecanvas-cli owners [<graph> | --all]            # GraphOwners in prefabs/scen
 nodecanvas-cli blackboards [--global]
 nodecanvas-cli lint [graph... | --changed] [--min info|warning|error] [--json]
 nodecanvas-cli types [query] [--role action|condition|bt|composite|decorator|fsm|dt]
-nodecanvas-cli members <Type> [filter]
+nodecanvas-cli members <Type> [filter] [--all] [--json]  # properties and method overloads
 nodecanvas-cli refactor rename-member|rename-type|retarget ... [--dry-run]
 nodecanvas-cli refactor rename-member Type.Old=New [Type.Old(P1,P2)=New ...] [--file pairs.txt]
 nodecanvas-cli new <path.asset> --kind bt|fsm|dt [--var "Name:type[=value][:pub]"]
@@ -140,11 +141,17 @@ nodecanvas-cli calibrate --unity [graph...] [--write]             # compare esti
 ```
 
 `<graph>` is a path, an asset name, a unique prefix, or `Prefab.prefab:GameObject` for bound graphs;
-`--kind bt|fsm|dt` disambiguates names shared by graphs of different kinds.
+`--kind bt|fsm|dt` disambiguates equally close matches. An exact name with the wrong kind stops
+the command. For several owners named `Guard` in one file, use the address printed by `list`,
+such as `Scene.unity:Guard#1003`. With `show --expand`, `--expand-depth N` controls the number
+of nested graph levels (default 3). `--depth D` controls the depth of the main behaviour tree.
 
-The NodeCanvas editor never saves a node's size, so layout estimates it from the node's text and works without Unity;
-`layout --unity` takes exact sizes from the open Editor and fails if there is none. Layout of created/moved nodes can be
-tuned with `nodecanvas-cli.json` in the Unity project root:
+NodeCanvas does not store node sizes, so layout estimates them from the displayed text. For measured
+sizes, use `layout --unity` with an open Editor. It draws a temporary graph and restores the previous
+subgraph and selection. Undrawn nodes keep their estimates. To measure a bound tree, pass its owner
+address from `list`. For a scene, open it in the Editor and save any pending edits first.
+
+Configure layout in `nodecanvas-cli.json` at the Unity project root.
 
 ```json
 {"layout": {"grid": 20, "level_gap": 100, "sibling_gap": 60}, "scaffold": {"comments": false}}
@@ -152,7 +159,9 @@ tuned with `nodecanvas-cli.json` in the Unity project root:
 
 Gaps are clear space between node edges. `"sizing": "fixed"` brings back the old behaviour: nodes count as points and the
 gaps (200 and 300 by default) are distances between their top-left corners. `calibrate --unity --write` stores the
-character width of your Editor's font as `layout.char_width`.
+character width of your Editor's font as `layout.char_width`. Calibration measures standalone assets
+by default. Pass graph addresses to select specific graphs, including bound graphs. A node-count
+mismatch stops the whole calibration before writing.
 
 ### Editing example
 
@@ -175,28 +184,83 @@ nodecanvas-cli apply Bot_BT ops.json
 
 All operations and value forms: [skills/nodecanvas-cli/references/ops.md](skills/nodecanvas-cli/references/ops.md).
 
+### Checking and saving edits
+
+Run `lint --json` for a project-wide check. It reports unreadable graphs and components
+(`unreadable-graph` and `unreadable-owner`), inaccessible files, directories and C# sources,
+incomplete or duplicate variable identities (`invalid-variable`) and conflicting Unity metadata
+(`duplicate-guid`).
+Scans keep the readable results and identify skipped files on stderr. A project-wide
+`refactor` refuses to save after an incomplete scan. Fix the files or use `--graph` for a targeted edit.
+
+The CLI stages all files before installing changes. It rechecks the original bytes
+before each replacement and creates new assets and their `.meta` files only if absent.
+If a write fails, it attempts to restore previous files while protecting intervening edits.
+Replacement is atomic per file. An interrupted process or power failure can leave a multi-file
+edit incomplete. Keep the project under version control and inspect the diff after a failure.
+
+FSM reachability includes `AnyState` and other independent entry nodes. A `stale-mapping`
+diagnostic includes a `prune-mapping` operation for the missing variable ID. Check the proposed edit
+with `apply --dry-run`. It refuses to remove a live mapping or use an invalid child blackboard.
+
+If code assigns a graph at runtime, copy the exact owner address from `owners --all` into the
+project configuration after checking the assignment. This changes `owner-missing-graph` to an
+informational `runtime-graph` for that owner. Broken graph references still produce diagnostics.
+
+```json
+{"owners": {"assigned_at_runtime": ["Assets/Prefabs/Agent.prefab:Agent"]}}
+```
+
+`verify --unity` validates an isolated snapshot of each graph in the open Editor. Unity may
+reorder its object references during import. Both verification and measurement reconstruct the file's
+table by GUID and file ID, retaining null entries. An unmatched object stops the operation with
+`unresolved-reference`. With `--changed`, verification includes callers affected by C# edits and
+their direct parent graphs. Compilation errors stop
+the check even if the Editor still has the old assemblies loaded. Open scenes before verifying
+bound graphs. A closed scene is reported as `scene-not-open` and skipped.
+
+Use `--resave` in Edit Mode to reserialize standalone assets. Validation errors, lost bindings,
+unsaved Editor changes, unexpected counts, a different start node or a serialization mismatch
+prevent saving. The CLI checks that the file is unchanged before writing and never replays a save
+after a lost connection. In `--json` output, `ok` describes verification and `saved` reports an actual
+write. An unchanged asset also returns `saved: false`.
+
 ## How it works
 
 - **Container codec** — finds `_serializedGraph` (assets) or `_boundGraphSerialization` (GraphOwner
-  components) and decodes Unity's folded single-quoted YAML scalar; encoding reproduces Unity's folding
-  rule exactly, so untouched graphs stay byte-identical.
+  components) and decodes Unity's single- or double-quoted YAML. Untouched fields retain their original
+  escapes, line endings and folding.
 - **FullSerializer JSON** — numbers keep their original text and keys their order; new objects are
   written in FullSerializer's field order. Semantics of omitted values follow FullSerializer: a missing
   field keeps its C# initializer, while a serialized parameter without `_value` holds `default(T)`.
 - **Schema from sources** — NodeCanvas ships as source code, so nodecanvas-cli scans the project's C# files
-  (lazily, with an mtime cache in `~/.cache/nodecanvas-cli`) for task/node fields, initializers, enums,
+  lazily for task/node fields, initializers, enums,
   display names, connection limits and the methods available to reflection tasks. Without NodeCanvas
-  sources, reading and editing still work with reduced detail.
+  sources, reading and editing still work with reduced detail. New assets use the installed
+  NodeCanvas 3.x serializer version when its source is available. Concrete action and condition
+  lists keep their original representation when FullSerializer omits `$type`.
+- **Project index** — repeated `refs` searches reuse parsed references for unchanged files. A file's
+  modification time, metadata change time and size determine when to rebuild its entry. Rendered labels
+  also depend on C# sources, referenced assets and owner blackboards. The cache lives under `$XDG_CACHE_HOME/nodecanvas-cli`
+  (default `~/.cache/nodecanvas-cli`). Set `NODECANVAS_CLI_CACHE_DIR` to relocate it, or
+  `NODECANVAS_CLI_NO_CACHE=1` to disable cache reads and writes.
 - **Normalization** — after an edit, nodes are renumbered the way the NodeCanvas editor does
   (depth-first from the root), `$id`s are written only on referenced nodes, and BT children keep a
   left-to-right position order matching their execution order.
 
 ## Limitations
 
-- NodeCanvas 3.x serialization only.
+- NodeCanvas 3.x serialization only. Explicit FullSerializer node `$id` values must match their
+  positions in the node list. A conflict makes the graph unreadable because connections use these IDs.
 - Graphs serialized to an external JSON file (`_externalSerializationFile`) are not supported.
 - C# scanning is heuristic (no compiler): unusual declarations may be missed; lint reports unresolved
   members as warnings when a type's base classes live outside the project sources.
+- The `node` command may emit `{"raw": ...}` to preserve a non-graph object such as an audio clip.
+  Object indices apply only to the original graph. Use `copy`, `extract` or `new --from` to transfer
+  a subtree and rebind its references.
+- Moving a subtree between files requires portable object references. File-local objects and ambiguous
+  indices whose meaning would change are rejected. Keep the relevant C# declarations available so the
+  tool can distinguish Unity references from integer fields.
 - Close the graph in the NodeCanvas editor (or let Unity reimport) before editing it externally.
 
 ## Development
@@ -204,13 +268,29 @@ All operations and value forms: [skills/nodecanvas-cli/references/ops.md](skills
 ```bash
 pip install -e ".[dev]"
 pytest
+ruff check . && ruff format --check . && mypy src  # versions pinned in CI
+python scripts/benchmark_refs.py                  # 500 synthetic graphs, cold and warm searches
 python tests/fixtures/generate.py      # regenerate synthetic fixtures
 UPDATE_SNAPSHOTS=1 pytest              # refresh show snapshots
-python scripts/roundtrip_check.py <UnityProject>   # verify byte-exact round-trip on a real project
+python scripts/roundtrip_check.py <UnityProject>   # read-only, fails on any byte difference
+python -m build && python scripts/check_dist.py    # start with an empty dist directory
 ```
 
-Tests run against synthetic graphs and small stubs of the NodeCanvas API surface
-(`tests/fixtures/project/Assets/Stubs`); NodeCanvas itself is a commercial asset and is not included.
+Tests use synthetic graphs and small stubs of the NodeCanvas API in `tests/fixtures/project/Assets/Stubs`.
+NodeCanvas is a commercial asset and is not included.
+
+For an integration check, open a disposable copy of a project with NodeCanvas and the Pipeline package.
+Run the following from the copy. Use graph names or owner addresses from `list`. Repeat after a script
+reload to catch changes to the Editor's reference table. Inspect `status`, `issues` and `console`
+for each graph and compare the working tree before and after the checks.
+
+```bash
+nodecanvas-cli list --json
+nodecanvas-cli lint --json
+nodecanvas-cli verify --unity Bot_BT Bot_FSM --json
+nodecanvas-cli layout Bot_BT --unity --dry-run
+nodecanvas-cli calibrate --unity
+```
 
 ## License
 

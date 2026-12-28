@@ -445,3 +445,46 @@ def test_lint_child_order_compares_centres(ncg, project):
     ops = [{"op": "set", "node": g.nid(other), "path": "_position", "value": [x + 20, 900]}]
     assert apply(ncg, project, "Bot_BT", ops, "--force")[0] == 0
     assert (f"#{g.nid(parent)}", "child-order") in lint_codes(ncg)
+
+
+def test_deep_tree_is_safe_to_explain_display_and_layout(project):
+    from nodecanvas_cli.config import Layout
+    from nodecanvas_cli.explain import BTExplainer, graph_stats
+    from nodecanvas_cli.layout import Layouter
+    from nodecanvas_cli.serialized import set_endpoints
+    from nodecanvas_cli.views import tree
+
+    ws = Workspace(project)
+    g = ws.graph("Sub_BT")
+    g.nodes.clear()
+    g.connections.clear()
+    for i in range(1300):
+        g.nodes.append({"$type": "NodeCanvas.BehaviourTrees.Sequencer"})
+        if i:
+            link = {}
+            set_endpoints(link, str(i - 1), str(i))
+            g.connections.append(link)
+    g.reindex()
+    g.renumber()
+    assert len(tree(g, ws.renderer(g))) == 1300
+    assert graph_stats(ws, g)["depth"] == 1300
+    explainer = BTExplainer(ws, g)
+    assert len(explainer.paths(g.nodes[-1])[0]) == 1300
+    assert "result of #1299" in explainer.gate(g.prime, 0)[0]
+    for mode in ("content", "fixed"):
+        lay = Layouter(g, Layout(sizing=mode))
+        lay.relayout(g.prime)
+        assert lay.pos(g.nodes[-1])[1] > lay.pos(g.nodes[-2])[1] > 0
+
+
+def test_depth_of_shared_subtrees_and_back_edges():
+    from nodecanvas_cli.model import tree_depths
+
+    edges = []
+    for i in range(100):
+        k = 3 * i
+        edges.extend([(k, k + 1), (k, k + 2), (k + 1, k + 3), (k + 2, k + 3)])
+    g = FakeGraph(edges)
+    assert tree_depths(g, g.nodes[0])[id(g.nodes[-1])] == 200
+    g = FakeGraph([(0, 1), (1, 2), (2, 2), (2, 0)])
+    assert [tree_depths(g, g.nodes[0])[id(n)] for n in g.nodes] == [0, 1, 2]

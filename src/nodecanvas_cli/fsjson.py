@@ -7,13 +7,27 @@ preserved, and strings are escaped the way FullSerializer escapes them.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
+
+# FullSerializer's metadata is distinct from user-defined fields of the serialized class.
+TYPE = "$type"
+OBJECT_ID = "$id"
+REFERENCE = "$ref"
+CONTENT = "$content"
+VERSION = "$version"
+METADATA = frozenset({TYPE, OBJECT_ID, REFERENCE, VERSION})
+
+
+def type_name(obj: dict, default: str = "") -> str:
+    return obj.get(TYPE) or default
 
 
 class Num(float):
     """A float that remembers how it was written."""
 
     __slots__ = ("text",)
+    text: str
 
     def __new__(cls, text: str):
         obj = float.__new__(cls, text)
@@ -24,9 +38,30 @@ class Num(float):
         return self.text
 
 
+def _unique_object(pairs: list) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def load_input(text: str) -> Any:
+    """Read user-authored JSON. Only existing FullSerializer data may contain nonfinite numbers."""
+
+    def number(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite number {token!r}")
+        return value
+
+    return json.loads(text, parse_float=number, parse_constant=number, object_pairs_hook=_unique_object)
+
+
 def loads(text: str) -> Any:
     # FullSerializer writes float infinities and NaN as bare Infinity/-Infinity/NaN
-    return json.loads(text, parse_float=Num, parse_constant=Num)
+    return json.loads(text, parse_float=Num, parse_constant=Num, object_pairs_hook=_unique_object)
 
 
 _ESC = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\b": "\\b", "\f": "\\f"}
@@ -63,7 +98,7 @@ def _num(v) -> str:
 
 
 def dumps(v: Any) -> str:
-    parts = []
+    parts: list[str] = []
     _write(v, parts)
     return "".join(parts)
 

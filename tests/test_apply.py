@@ -703,3 +703,105 @@ def test_saving_two_graphs_of_one_file(project):
     ws = Workspace(project)
     assert ws.graph("Twin:Sentry").nodes[0]["_comment"].startswith("word word")
     assert ws.graph("Twin:Other").nodes[0]["_comment"] == "second"
+
+
+def test_apply_catches_another_occurrence_of_existing_error(ncg, project):
+    from nodecanvas_cli.workspace import Workspace
+
+    ws = Workspace(project)
+    g = ws.graph("Bot_BT")
+    dangling = {"_targetVariableID": "bad-id", "_name": "Lost"}
+    g.nodes[3]["_condition"]["valueA"] = dangling
+    ws.save(g)
+    path = project / g.loaded.slot.path
+    original = path.read_bytes()
+    code, out, _ = apply(
+        ncg, project, "Bot_BT", [{"op": "set", "node": 3, "path": "_condition.valueB", "raw": True, "value": dangling}]
+    )
+    assert code == 1 and "dangling-var" in out and path.read_bytes() == original
+
+
+def test_preview_retains_numbers_in_comments(ncg, project):
+    def comment(number, *flags):
+        return apply(
+            ncg, project, "Bot_BT", [{"op": "set", "node": 9, "path": "_comment", "value": f"Bug #{number}"}], *flags
+        )
+
+    assert comment(42)[0] == 0
+    code, out, err = comment(43, "--dry-run")
+    assert code == 0 and "Bug #42" in out and "Bug #43" in out, err
+
+
+def test_preview_keeps_dialogue_jump_targets(ncg, project):
+    from nodecanvas_cli.workspace import Workspace
+
+    ws = Workspace(project)
+    g = ws.graph("Talk_DT")
+    g.nodes[0]["_UID"] = "uid-start"
+    ws.save(g)
+    code, out, err = apply(
+        ncg,
+        project,
+        "Talk_DT",
+        [{"op": "set", "node": 5, "path": "_sourceNodeUID._targetNodeUID", "raw": True, "value": "uid-start"}],
+        "--dry-run",
+    )
+    assert code == 0 and "Jump → #2" in out and "Jump → #0" in out, err
+
+
+def test_parallel_dialogue_choices_keep_order_and_labels(ncg, project):
+    add = {"op": "choice-add", "node": "1", "text": "Who, again?", "to": "2"}
+    assert apply(ncg, project, "Talk_DT", [add])[0] == 0
+    out = ncg("why", "Talk_DT", "2")[1]
+    assert 'choice 1 "Who are you?"' in out and 'choice 3 "Who, again?"' in out
+
+    remove = {"op": "choice-remove", "node": "1", "choice": 3}
+    assert apply(ncg, project, "Talk_DT", [remove])[0] == 0
+    assert 'choice 1 "Who are you?"' in ncg("why", "Talk_DT", "2")[1]
+    assert 'choice 2 "Let me pass."' in ncg("why", "Talk_DT", "3")[1]
+
+
+def test_recursive_removal_reindexes_once_and_keeps_shared_nodes(project, monkeypatch):
+    from nodecanvas_cli.ops import Editor
+    from nodecanvas_cli.serialized import set_endpoints
+    from nodecanvas_cli.workspace import Workspace
+
+    ws = Workspace(project)
+    g = ws.graph("Sub_BT")
+    g.nodes[:] = [{"_name": str(i)} for i in range(1500)]
+    g.connections.clear()
+    # The chain ends in a diamond, a shared descendant and a link from outside it.
+    edges = [(i, i + 1) for i in range(1499)] + [(1495, 1497), (1495, 1497), (0, 1498)]
+    for src, dst in edges:
+        conn = {}
+        set_endpoints(conn, str(src), str(dst))
+        g.connections.append(conn)
+    g.reindex()
+    original = g._index
+    calls = []
+
+    def record():
+        calls.append(len(g.nodes))
+        original()
+
+    monkeypatch.setattr(g, "_index", record)
+    ed = Editor(ws, g)
+    ed.op_remove({"node": 1, "recursive": True})
+    assert calls == [3]
+    assert [n["_name"] for n in g.nodes] == ["0", "1498", "1499"]
+    assert g.children(g.prime) == [ed.node(1498)] and g.children(ed.node(1498)) == [ed.node(1499)]
+
+
+def test_bulk_removal_unlinks_parallel_choices_in_original_order(project):
+    from nodecanvas_cli.ops import Editor
+    from nodecanvas_cli.workspace import Workspace
+
+    ws = Workspace(project)
+    g = ws.graph("Talk_DT")
+    ed = Editor(ws, g)
+    ed.op_choice_add({"node": 1, "text": "Also first", "to": 2})
+    ed.op_choice_add({"node": 1, "text": "No link"})
+    ed.op_remove({"node": 2, "recursive": True})
+    choices = ed.node(1)["availableChoices"]
+    assert [c["statement"]["_text"] for c in choices] == ["Let me pass.", "Who are you?", "Also first", "No link"]
+    assert g.children(ed.node(1)) == [ed.node(3)]

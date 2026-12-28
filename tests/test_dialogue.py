@@ -138,3 +138,68 @@ def test_dt_lint(ncg, project):
     assert "empty-text" in out and "choice 3 leads nowhere" in out
     code, _, err = ncg("dt", "export", "--locales", "xx")
     assert code == 1 and "unknown locale" in err
+
+
+def test_import_sparse_updates_do_not_clear_other_fields(ncg, project):
+    out = project / "sparse.json"
+    rows = [
+        {"graph": ASSET, "key": "uid-guard-intro", "ru": "Стой."},
+        {"graph": ASSET, "key": "#1:1", "en": "Who are you?"},
+    ]
+    out.write_text(json.dumps(rows))
+    code, _, err = ncg("dt", "import", out)
+    assert code == 0, err
+    _, graph = _graph_data(project)
+    intro = graph["nodes"][2]["statement"]
+    assert intro["_text"] == "I guard this gate." and intro["_meta"] == "calm"
+    assert intro["_localizations"][0]["Value"]["text"] == "Стой."
+    assert graph["nodes"][1]["availableChoices"][0]["statement"]["_localizations"][0]["Value"]["text"] == "Who are you?"
+
+
+def test_bad_import_never_writes_partial_file(ncg, project):
+    before = (project / ASSET).read_bytes()
+    for bad in (
+        "{",
+        "[42]",
+        '[{"key":"#0","text":"x"}]',
+        '[{"graph":"Talk_DT","key":"#0","text":{}}]',
+        "graph,key,text\nTalk_DT,#0,x\nTalk_DT,#1:1\n",
+        "graph,key,text\nTalk_DT,#0,x,extra\n",
+        "graph,key,text,text\nTalk_DT,#0,x,y\n",
+        "graph,key,text\nTalk_DT,#0,x\nTalk_DT,#0,y\n",
+        "graph,key,ru,Russian\nTalk_DT,#0,x,y\n",
+    ):
+        path = project / ("bad.json" if bad[:1] in "[{" else "bad.csv")
+        path.write_text(bad)
+        code, _, err = ncg("dt", "import", path)
+        assert code == 1 and err.startswith("error:"), (bad, err)
+        assert (project / ASSET).read_bytes() == before
+
+
+def test_failed_export_does_not_save_uids(ncg, project):
+    before = (project / ASSET).read_bytes()
+    for args in (("--locales", "xx"), ("--locales", "ru,Russian"), ("-o", project / ASSET), ("-o", project)):
+        code, _, err = ncg("dt", "export", "--assign-uids", *args)
+        assert code == 1 and err.startswith("error:")
+        assert (project / ASSET).read_bytes() == before
+
+
+def test_translation_preserves_dictionary_format_and_audio(ncg, project):
+    from nodecanvas_cli.workspace import Workspace
+
+    ws = Workspace(project)
+    g = ws.graph("Talk_DT")
+    g.nodes[2]["statement"]["_localizations"] = {"Russian": {"text": "Было", "audio": 3}}
+    ws.save(g)
+    out = project / "talk.json"
+    assert ncg("dt", "export", "--locales", "ru,en", "--format", "json", "-o", out)[0] == 0
+    rows = json.loads(out.read_text())
+    assert rows[3]["ru"] == "Было"
+    rows[3].update(ru="", en="Hello")
+    out.write_text(json.dumps(rows))
+    code, _, err = ncg("dt", "import", out)
+    assert code == 0, err
+    _, graph = _graph_data(project)
+    locs = graph["nodes"][2]["statement"]["_localizations"]
+    assert locs["Russian"]["audio"] == 3 and not locs["Russian"].get("text")
+    assert locs["English"]["text"] == "Hello"

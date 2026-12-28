@@ -40,4 +40,4 @@ else
         exit 2
     fi
 fi
-PYTHONPATH="$src${PYTHONPATH:+:$PYTHONPATH}" exec "$py" -m nodecanvas_cli "$@"
+exec "$py" "$src/nodecanvas_cli/__main__.py" "$@"

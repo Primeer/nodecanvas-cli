@@ -1,0 +1,101 @@
+// Unity can reorder or compact its reference table during import. Pair the file's
+// JSON with the file's exact reference order, using Unity only for object identity.
+// Validation and GraphEditor.SetReferences can mutate the graph, so use a private instance.
+var targets = new string[][] { /*TARGETS*/ };
+var snapshots = new string[] { /*SNAPSHOTS*/ };
+var referenceKeys = new string[][] { /*REFERENCE_KEYS*/ };
+string DecodeSnapshot(string encoded) {
+    return encoded == null ? null : System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(encoded));
+}
+string ReferenceKey(UnityEngine.Object obj) {
+    if (obj == null) return null;
+    var culture = System.Globalization.CultureInfo.InvariantCulture;
+    if (EditorUtility.IsPersistent(obj) && AssetDatabase.TryGetGUIDAndLocalFileIdentifier(obj, out string guid, out long id))
+        return guid + ":" + id.ToString(culture);
+    var global = GlobalObjectId.GetGlobalObjectIdSlow(obj);
+    return global.assetGUID.ToString() + ":" + unchecked((long)global.targetObjectId).ToString(culture);
+}
+string RestoreReferences(string path, string[] keys, ref List<UnityEngine.Object> references, ref bool different) {
+    if (keys == null) return null;
+    var live = references ?? new List<UnityEngine.Object>();
+    var objects = new Dictionary<string, UnityEngine.Object>(StringComparer.Ordinal);
+    foreach (var obj in live) {
+        var key = ReferenceKey(obj);
+        if (key == null) continue;
+        if (objects.TryGetValue(key, out var prior) && prior != obj)
+            return "Multiple objects match GUID:fileID " + key;
+        objects[key] = obj;
+    }
+    var ordered = new List<UnityEngine.Object>(keys.Length);
+    for (var i = 0; i < keys.Length; i++) {
+        var key = keys[i];
+        if (key == null) {
+            ordered.Add(null);
+            continue;
+        }
+        if (key.StartsWith(":", StringComparison.Ordinal)) key = AssetDatabase.AssetPathToGUID(path) + key;
+        if (!objects.TryGetValue(key, out var value))
+            return "Unity could not match reference [" + i + "] to GUID:fileID " + key;
+        ordered.Add(value);
+    }
+    different |= !ordered.SequenceEqual(live);
+    references = ordered;
+    return null;
+}
+string LoadSnapshot(int index, Action<string> reimport, out NodeCanvas.Framework.Graph graph,
+    out NodeCanvas.Framework.Graph asset, out bool dirty, out bool different, out string detail) {
+    var path = targets[index][0];
+    var anchor = targets[index][1];
+    var snapshot = DecodeSnapshot(snapshots[index]);
+    graph = null;
+    asset = null;
+    detail = null;
+    dirty = different = false;
+    if (EditorUtility.scriptCompilationFailed) return "compilation-failed";
+    if (EditorApplication.isCompiling || EditorApplication.isUpdating) return "editor-busy";
+    Type graphType;
+    List<UnityEngine.Object> references;
+    string current;
+    if (anchor == "") {
+        asset = AssetDatabase.LoadAssetAtPath<NodeCanvas.Framework.Graph>(path);
+        if (reimport != null && (asset == null || !EditorUtility.IsDirty(asset))) {
+            reimport(path);
+            asset = AssetDatabase.LoadAssetAtPath<NodeCanvas.Framework.Graph>(path);
+        }
+        if (asset == null) return "not-loaded";
+        dirty = EditorUtility.IsDirty(asset);
+        graphType = asset.GetType();
+        current = asset.GetSerializedJsonData();
+        references = asset.GetSerializedReferencesData();
+    } else {
+        var owners = new List<NodeCanvas.Framework.GraphOwner>();
+        if (path.EndsWith(".unity", StringComparison.OrdinalIgnoreCase)) {
+            var scene = UnityEngine.SceneManagement.SceneManager.GetSceneByPath(path);
+            if (!scene.isLoaded) return "scene-not-open";
+            dirty = scene.isDirty;
+            foreach (var root in scene.GetRootGameObjects()) owners.AddRange(root.GetComponentsInChildren<NodeCanvas.Framework.GraphOwner>(true));
+        } else {
+            var go = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+            if (reimport != null && (go == null || (!EditorUtility.IsDirty(go) &&
+                !go.GetComponentsInChildren<NodeCanvas.Framework.GraphOwner>(true).Any(o => EditorUtility.IsDirty(o))))) {
+                reimport(path);
+                go = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+            }
+            if (go == null) return "not-loaded";
+            dirty = EditorUtility.IsDirty(go);
+            owners.AddRange(go.GetComponentsInChildren<NodeCanvas.Framework.GraphOwner>(true));
+        }
+        var owner = owners.FirstOrDefault(o => unchecked((long)GlobalObjectId.GetGlobalObjectIdSlow(o).targetObjectId).ToString(System.Globalization.CultureInfo.InvariantCulture) == anchor);
+        if (owner == null) return "owner-not-found";
+        dirty |= EditorUtility.IsDirty(owner);
+        graphType = owner.graphType;
+        current = owner.boundGraphSerialization;
+        references = owner.boundGraphObjectReferences?.ToList();
+    }
+    snapshot = snapshot ?? current;
+    different = snapshot != current;
+    detail = RestoreReferences(path, referenceKeys[index], ref references, ref different);
+    if (detail != null) return "unresolved-reference";
+    graph = (NodeCanvas.Framework.Graph)ScriptableObject.CreateInstance(graphType);
+    return graph.Deserialize(snapshot, references, false) ? "ok" : "deserialize-failed";
+}

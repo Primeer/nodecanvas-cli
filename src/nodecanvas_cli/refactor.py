@@ -10,37 +10,49 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from . import fsjson
-from .lint import ERROR, lint_graph
+from .bindings import assignable, retarget_fix, ws_full
+from .errors import NodeCanvasCliError
+from .lint import ERROR, introduced_issues, lint_graph
 from .model import Graph, walk
+from .ops import OpError, apply_ops
 from .schema import simple_name, variable_value_type
-from .views import render_graph
+from .serialized import TARGET_VARIABLE_ID
+from .views import change_view
 
 
-class RefactorError(Exception):
+class RefactorError(NodeCanvasCliError):
     pass
 
 
-def _rewrite_strings(obj, fn: Callable[[str], str]) -> int:
-    """Apply ``fn`` to every string value in ``obj`` (recursively, in place); return how many changed."""
+_TYPE_FIELDS = {fsjson.TYPE, "_type", "_missingType", "_paramsInfo", "_genericArgumentsInfo", "_baseInfo"}
+
+
+def _rewrite_types(obj: dict, fn: Callable[[str], str]) -> int:
+    """Visit serialized type names without touching user text or variable names."""
     changed = 0
-    if isinstance(obj, dict):
-        for k, v in list(obj.items()):
-            if isinstance(v, str):
-                nv = fn(v)
-                if nv != v:
-                    obj[k] = nv
+    for path, d in walk(obj):
+        for key, value in d.items():
+            if not isinstance(value, str):
+                continue
+            if key == "_recoveryState":
+                try:
+                    recovered = fsjson.loads(value)
+                except ValueError:
+                    continue
+                count = _rewrite_types(recovered, fn)
+                if count:
+                    d[key] = fsjson.dumps(recovered)
+                    changed += count
+            elif key in _TYPE_FIELDS or (not path and key == "type"):
+                # The second part of baseInfo is a member name, never a type.
+                if key == "_baseInfo":
+                    parts = value.split("|")
+                    new = "|".join(part if i == 1 else fn(part) for i, part in enumerate(parts))
+                else:
+                    new = fn(value)
+                if value != new:
+                    d[key] = new
                     changed += 1
-            else:
-                changed += _rewrite_strings(v, fn)
-    elif isinstance(obj, list):
-        for i, v in enumerate(obj):
-            if isinstance(v, str):
-                nv = fn(v)
-                if nv != v:
-                    obj[i] = nv
-                    changed += 1
-            else:
-                changed += _rewrite_strings(v, fn)
     return changed
 
 
@@ -105,10 +117,16 @@ def rename_member(
             return parts[0], acc, None
         return (parts[0], acc, tuple(simple_name(p) for p in (d.get("_paramsInfo") or "").split("|") if p))
 
-    refs = []
+    refs: List[tuple] = []
+
+    def collect(d: dict) -> bool:
+        match = parse(d)
+        if match is not None:
+            refs.append(match)
+        return False
+
     for g in graphs:
-        _member_refs(g.data, lambda d: bool(refs.append(parse(d))))
-    refs = [r for r in refs if r is not None]
+        _member_refs(g.data, collect)
     fulls = {t for t, _, _ in refs if t == tname or t.endswith("." + tname) or simple_name(t) == tname}
     if tname in fulls:  # a full name given: don't also touch My.Demo.Game.Bot for Demo.Game.Bot
         fulls = {tname}
@@ -235,25 +253,25 @@ def parse_renames(
 
 
 def rename_type(ws, graphs: List[Graph], old: str, new: str, assembly: Optional[str]) -> Dict[str, int]:
+    if not old.strip() or not new.strip():
+        raise RefactorError("type names cannot be empty")
     pat = re.compile(r"(?<![\w.+`])" + re.escape(old) + r"(?![\w`.])")
     asm = assembly
     if asm is None:
         decl = ws.schema.find(new)
         if decl is not None:
-            from .typenames import TypeNames
-
-            asm = TypeNames(ws)._assembly_of(decl)
+            asm = ws.types.assembly_of(decl)
     asm_pat = re.compile(r"(?<![\w.+`])" + re.escape(new) + r"((?:\+[\w`]+)*), ([\w.\-]+), Version=")
 
     def fn(s: str) -> str:
-        out = pat.sub(new, s)
+        out = pat.sub(lambda match: new, s)
         if out != s and asm:
             out = asm_pat.sub(lambda m: f"{new}{m.group(1)}, {asm}, Version=", out)
         return out
 
     counts: Dict[str, int] = {}
     for g in graphs:
-        n = _rewrite_strings(g.data, fn)
+        n = _rewrite_types(g.data, fn)
         if n:
             counts[g.loaded.slot.address] = n
     return counts
@@ -271,8 +289,6 @@ def retarget(
     force_all: bool = False,
     skipped: Optional[List[str]] = None,
 ) -> Dict[str, int]:
-    from .bindings import _retarget_fix, assignable, ws_full
-    from .ops import OpError, apply_ops
 
     if "." not in target.strip(".") or target.endswith("."):
         raise RefactorError(f"{target!r}: use Type.Method")
@@ -301,8 +317,8 @@ def retarget(
                     bad = None
                     for k, p in enumerate(d["parameters"]):
                         var = (
-                            g.var_by_id(p.get("_targetVariableID"))
-                            if isinstance(p, dict) and p.get("_targetVariableID")
+                            g.var_by_id(p.get(TARGET_VARIABLE_ID))
+                            if isinstance(p, dict) and p.get(TARGET_VARIABLE_ID)
                             else None
                         )
                         if var is not None and not assignable(ws.schema, variable_value_type(var), new_full[k]):
@@ -313,7 +329,7 @@ def retarget(
                         if skipped is not None:
                             skipped.append(f"{g.name}{g.owner_label(owner)}: {bad}")
                         continue
-                fix = _retarget_fix(ws, g, owner, path, d, to)
+                fix = retarget_fix(ws, g, owner, path, d, to)
                 if fix is None:
                     raise RefactorError(f"{g.name} {g.owner_label(owner)}: cannot rebuild this call")
                 fixes.append(fix)
@@ -329,28 +345,25 @@ def retarget(
 # ---------------------------------------------------------------------- command
 
 
-def _view(ws, g: Graph) -> List[str]:
-    lines = render_graph(g, ws.renderer(g), with_header=True)[1:]
-    return [re.sub(r"#\d+", "#", line) for line in lines]
-
-
 def cmd_refactor(ws, a) -> int:
     graphs = [ws.graph(a.graph, None)] if getattr(a, "graph", None) else ws.all_graphs()
 
     def watched(i):
         return i.severity == ERROR or i.code in ("arg-type-mismatch", "missing-member", "null-agent")
 
-    before = {
-        g.loaded.slot.address: (_view(ws, g), {(i.code, i.message) for i in lint_graph(ws, g) if watched(i)})
-        for g in graphs
-    }
+    def require_complete_scan():
+        if not a.graph and ws.problems and not a.dry_run:
+            raise RefactorError("incomplete project scan; fix unreadable files or limit the refactor with --graph")
+
+    before = {g.loaded.slot.address: (change_view(ws, g), lint_graph(ws, g)) for g in graphs}
+    require_complete_scan()
     snapshots = {g.loaded.slot.address: (copy.deepcopy(g.data), list(g.refs)) for g in graphs}
     new_names: set = set()
     try:
         if a.action == "rename-member":
             renames = parse_renames(a.renames, a.file, a.params)
             new_names = {new for _, new, _ in renames}
-            counts = {}
+            counts: Dict[str, int] = {}
             summary: List[str] = []
             for target, new, params in renames:
                 tname = target.rsplit(".", 1)[0]
@@ -416,10 +429,10 @@ def cmd_refactor(ws, a) -> int:
         g.reindex()
         print(f"== {addr}: {counts[addr]} change(s)")
         old_view, old_errors = before[addr]
-        diff = list(difflib.unified_diff(old_view, _view(ws, g), "before", "after", n=0, lineterm=""))
+        diff = list(difflib.unified_diff(old_view, change_view(ws, g), "before", "after", n=0, lineterm=""))
         print("\n".join(diff[2:]) if diff else "(no visible change in the compact view)")
-        for i in lint_graph(ws, g):
-            if watched(i) and (i.code, i.message) not in old_errors:
+        for i in introduced_issues(old_errors, lint_graph(ws, g)):
+            if watched(i):
                 print("lint: " + i.line())
                 # renaming graphs before the C# member is renamed is a normal order of work
                 expected = (
@@ -435,8 +448,8 @@ def cmd_refactor(ws, a) -> int:
     if a.dry_run:
         print(f"dry run: {total} change(s) in {len(changed)} graph(s), nothing written")
         return 0
-    for g in changed:
-        ws.save(g)
+    require_complete_scan()  # Replacement types may have loaded more C# sources lazily.
+    ws.save_many(changed)
     print(f"saved {len(changed)} graph(s), {total} change(s)")
     return 0
 

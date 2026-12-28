@@ -12,7 +12,9 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from . import fsjson
 from .csharp import ClassDecl
+from .errors import NodeCanvasCliError
 from .model import walk
 from .schema import strip_assembly
 
@@ -152,7 +154,7 @@ _QUALIFIED_RE = re.compile(
 )
 
 
-class TypeNameError(Exception):
+class TypeNameError(NodeCanvasCliError):
     """A type name typed by a person does not identify exactly one type."""
 
 
@@ -168,7 +170,7 @@ class TypeNames:
             q: Dict[str, str] = {}
             for g in self.ws.all_graphs():
                 for _, d in walk(g.data):
-                    for k in ("$type", "_type", "_missingType"):
+                    for k in (fsjson.TYPE, "_type", "_missingType"):
                         v = d.get(k)
                         if isinstance(v, str) and "[[" in v:
                             for m in _QUALIFIED_RE.finditer(v):
@@ -177,7 +179,7 @@ class TypeNames:
             self._qualified = q
         return self._qualified
 
-    def _assembly_of(self, decl: ClassDecl) -> str:
+    def assembly_of(self, decl: ClassDecl) -> str:
         rel = decl.file
         if rel in self._asm:
             return self._asm[rel] or "Assembly-CSharp"
@@ -314,7 +316,7 @@ class TypeNames:
             module = UNITY_MODULES.get(full[len("UnityEngine.") :], "UnityEngine.CoreModule")
             return f"{full}, {module}, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null"
         decl = self.ws.schema.find(full)
-        asm = self._assembly_of(decl) if decl is not None else "Assembly-CSharp"
+        asm = self.assembly_of(decl) if decl is not None else "Assembly-CSharp"
         return f"{full}, {asm}, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null"
 
 

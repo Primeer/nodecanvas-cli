@@ -10,35 +10,33 @@ with their real meaning.
 from __future__ import annotations
 
 import re
-from typing import Optional
+from typing import Optional, Protocol
 
+from . import fsjson
+from .container import ObjectRef
 from .csharp import ClassDecl
-from .model import Graph
 from .schema import Schema, short_generic, simple_name
+from .serialized import (
+    NESTED_KEYS,
+    NODE_UID,
+    SUBGRAPH_VARIABLE_ID,
+    TARGET_VARIABLE_ID,
+    TASK_FIELDS,
+    VALUE,
+    VARIABLE_MAP,
+    bb_inner,
+    declared_task,
+    element_type,
+    is_parameter,
+    is_unity_object,
+    reflection_field,
+    type_alias,
+)
 
 COMPARE = {"EqualTo": "==", "GreaterThan": ">", "LessThan": "<", "GreaterOrEqualTo": ">=", "LessOrEqualTo": "<="}
 OPERATION = {"Set": "=", "Add": "+=", "Subtract": "-=", "Multiply": "*=", "Divide": "/="}
-UNITY_OBJECT_BASES = {
-    "Object",
-    "GameObject",
-    "Component",
-    "Behaviour",
-    "MonoBehaviour",
-    "ScriptableObject",
-    "Transform",
-    "Graph",
-    "AudioClip",
-    "Texture",
-    "Texture2D",
-    "Sprite",
-    "Material",
-    "Mesh",
-    "AnimationClip",
-    "RuntimeAnimatorController",
-    "TextAsset",
-}
 NODE_BASE_FIELDS = {
-    "_UID",
+    NODE_UID,
     "_name",
     "_tag",
     "_position",
@@ -47,25 +45,13 @@ NODE_BASE_FIELDS = {
     "_collapsed",
     "_color",
     "_verboseLevel",
-    "$type",
-    "$id",
-    "$version",
+    fsjson.TYPE,
+    fsjson.OBJECT_ID,
+    fsjson.VERSION,
 }
-TASK_BASE_FIELDS = {"$type", "$version", "_isDisabled", "overrideAgent", "_invert"}
+TASK_BASE_FIELDS = {fsjson.TYPE, fsjson.VERSION, "_isDisabled", "overrideAgent", "_invert"}
 
 
-CS_ALIASES = {
-    "Boolean": "bool",
-    "Single": "float",
-    "Double": "double",
-    "Int32": "int",
-    "Int64": "long",
-    "String": "string",
-    "Object": "object",
-    "Byte": "byte",
-    "Char": "char",
-    "UInt32": "uint",
-}
 VALUE_DEFAULTS = {
     "bool": "false",
     "float": "0",
@@ -82,16 +68,10 @@ VALUE_DEFAULTS = {
 }
 
 
-def type_alias(name: str) -> str:
-    """``System.Single`` / ``Single`` -> ``float``; ``List<Pawn>`` stays as is."""
-    base = name.split(".")[-1]
-    return CS_ALIASES.get(base, base)
-
-
 def default_for_type(ftype: Optional[str]) -> str:
     if not ftype:
         return "∅"
-    t = _bb_inner(ftype) or ftype
+    t = bb_inner(ftype) or ftype
     t = type_alias(t.split("<")[0] if not t.startswith(("List<", "Dictionary<")) else t)
     return VALUE_DEFAULTS.get(t, "null")
 
@@ -100,10 +80,20 @@ def _short_ns(type_name: str) -> str:
     return short_generic(type_name)
 
 
+class ValueContext(Protocol):
+    """The variable and object tables local to one serialized value or graph."""
+
+    def var_by_id(self, vid: str) -> Optional[dict]: ...
+    def ref(self, index) -> Optional[ObjectRef]: ...
+
+
 class Renderer:
-    def __init__(self, graph: Graph, schema: Optional[Schema], resolve_ref=None, sub_vars=None):
+    def __init__(
+        self, graph: ValueContext, schema: Optional[Schema], resolve_ref=None, sub_vars=None, external_keys=None
+    ):
         self.positions = False
-        self.resolved = set()  # (variable id, name) found outside the local blackboard (owner / global)
+        self._external_keys = external_keys
+        self._resolved: Optional[set[tuple]] = None
         self.g = graph
         self.schema = schema
         self.resolve_ref = resolve_ref  # (ObjectRef) -> display str
@@ -116,7 +106,9 @@ class Renderer:
             v = self.g.var_by_id(vid)
             if v is not None:
                 return "$" + v.get("_name", name or "?")
-            if (vid, name) in self.resolved:
+            if self._resolved is None:
+                self._resolved = self._external_keys() if self._external_keys is not None else set()
+            if (vid, name) in self._resolved:
                 return f"${name}"
             return f"${name}!" if name else f"$<missing {vid[:8]}>"
         if name:
@@ -131,28 +123,12 @@ class Renderer:
             return self.resolve_ref(r)
         return f"<{r.guid or r.file_id}>"
 
-    def _is_unity_object(self, type_name: Optional[str], ctx: Optional[ClassDecl]) -> bool:
-        if not type_name:
-            return False
-        t = type_name.split("<")[-1].rstrip(">").strip()
-        name = t.split(".")[-1]
-        if name in UNITY_OBJECT_BASES:
-            return True
-        if self.schema is None:
-            return False
-        decl = self.schema.find_simple(name, ctx)
-        if decl is None:
-            return False
-        for c in self.schema.chain(decl):
-            if any(re.sub(r"<.*>", "", b).split(".")[-1] in UNITY_OBJECT_BASES for b in c.bases):
-                return True
-        return False
-
     def default_of(self, init: Optional[str], ftype: Optional[str], ctx: Optional[ClassDecl]) -> str:
         if init is None:
-            if ftype and self.schema is not None and self.schema.enum_for(_bb_inner(ftype) or ftype, ctx) is not None:
-                enum = self.schema.enum_for(_bb_inner(ftype) or ftype, ctx)
-                return enum.enum_values().get(0, "0")
+            if ftype and self.schema is not None:
+                enum = self.schema.enum_for(bb_inner(ftype) or ftype, ctx)
+                if enum is not None:
+                    return enum.enum_values().get(0, "0")
             return default_for_type(ftype)
         t = init.strip()
         t = re.sub(r"(?<=\d)[fFdDmM]$", "", t)
@@ -170,7 +146,7 @@ class Renderer:
             enum = self.schema.enum_for(ftype, ctx) if (self.schema and ftype and not isinstance(v, float)) else None
             if enum is not None:
                 return enum.enum_name(int(v))
-            if ftype and self._is_unity_object(ftype, ctx) and not isinstance(v, float):
+            if ftype and is_unity_object(self.schema, bb_inner(ftype) or ftype, ctx) and not isinstance(v, float):
                 return self.objref(v)
             return repr(v) if isinstance(v, float) else str(v)
         if isinstance(v, str):
@@ -178,29 +154,29 @@ class Renderer:
         if v is None:
             return "null"
         if isinstance(v, list):
-            return "[" + ", ".join(self.literal(x, _elem_type(ftype), ctx) for x in v) + "]"
+            return "[" + ", ".join(self.literal(x, element_type(ftype), ctx) for x in v) + "]"
         if isinstance(v, dict):
             return self.dict_value(v, ftype, ctx)
         return str(v)
 
     def dict_value(self, d: dict, ftype: Optional[str] = None, ctx: Optional[ClassDecl] = None) -> str:
-        if "$content" in d:
-            t = d.get("$type")
+        if fsjson.CONTENT in d:
+            t = d.get(fsjson.TYPE)
             enum = self.schema.find(t) if (self.schema and t) else None
-            if enum is not None and enum.kind == "enum" and isinstance(d["$content"], int):
-                return enum.enum_name(d["$content"])
-            return self.literal(d["$content"], t, ctx)
+            if enum is not None and enum.kind == "enum" and isinstance(d[fsjson.CONTENT], int):
+                return enum.enum_name(d[fsjson.CONTENT])
+            return self.literal(d[fsjson.CONTENT], t, ctx)
         if "_baseInfo" in d:
-            return member_display(d["_baseInfo"])
-        if "$ref" in d and len(d) == 1:
-            return f"#{d['$ref']}"
-        if _is_bbparam(d, ftype):
+            return member_display(d["_baseInfo"] or "?")
+        if fsjson.REFERENCE in d and len(d) == 1:
+            return f"#{d[fsjson.REFERENCE]}"
+        if is_parameter(d, ftype):
             return self.param(d, ftype, ctx)
-        t = d.get("$type")
+        t = d.get(fsjson.TYPE)
         if t and self.schema is not None and self.schema.role(t) in ("action", "condition", "task"):
             return self.task(d)
         keys = [k for k in d if not k.startswith("$")]
-        vt = (t or _bb_inner(ftype) or ftype or "").split(".")[-1]
+        vt = (t or bb_inner(ftype) or ftype or "").split(".")[-1]
         if set(keys) <= {"x", "y", "z", "w"} and (keys or vt.startswith(("Vector", "Quaternion"))):
             n = {"Vector2": 2, "Vector2Int": 2, "Vector4": 4, "Quaternion": 4}.get(vt, 4 if "w" in d else 3)
             return "(" + ", ".join(_num(d.get(c, 0)) for c in "xyzw"[:n]) + ")"
@@ -213,14 +189,14 @@ class Renderer:
     def param(
         self, d: dict, ftype: Optional[str] = None, ctx: Optional[ClassDecl] = None, init: Optional[str] = None
     ) -> str:
-        if "_name" in d or "_targetVariableID" in d:
-            return self.var(d.get("_name"), d.get("_targetVariableID"))
-        if "_value" in d:
-            inner = _bb_inner(ftype) or d.get("_type")
-            return self.literal(d["_value"], inner, ctx)
+        if "_name" in d or TARGET_VARIABLE_ID in d:
+            return self.var(d.get("_name"), d.get(TARGET_VARIABLE_ID))
+        if VALUE in d:
+            inner = bb_inner(ftype) or d.get("_type")
+            return self.literal(d[VALUE], inner, ctx)
         # A serialized BBParameter without "_value" holds default(T): FullSerializer omits members
         # equal to a freshly constructed BBParameter, and deserialization creates a new instance.
-        inner = _bb_inner(ftype) or d.get("_type")
+        inner = bb_inner(ftype) or d.get("_type")
         if inner and self.schema is not None:
             enum = self.schema.enum_for(inner, ctx)
             if enum is not None:
@@ -236,13 +212,13 @@ class Renderer:
         v = owner[name]
         if v == {} and ftype is None:
             return "default"
-        if isinstance(v, dict) and _is_bbparam(v, ftype):
+        if isinstance(v, dict) and is_parameter(v, ftype):
             return self.param(v, ftype, ctx, init)
         return self.literal(v, ftype, ctx)
 
     def fields_inline(self, d: dict, type_name: Optional[str], skip=()) -> str:
         decl = self.schema.find(type_name) if (self.schema and type_name) else None
-        fields = self.schema.fields(type_name) if decl is not None else {}
+        fields = self.schema.fields(type_name) if self.schema and type_name and decl is not None else {}
         parts = []
         for k, v in d.items():
             if k in skip or k.startswith("$") or k in NODE_BASE_FIELDS or k in TASK_BASE_FIELDS:
@@ -267,16 +243,16 @@ class Renderer:
 
     def agent(self, task: dict) -> str:
         oa = task.get("overrideAgent")
-        if isinstance(oa, dict) and (oa.get("_name") or oa.get("_targetVariableID")):
-            return "@" + self.var(oa.get("_name"), oa.get("_targetVariableID"))[1:]
-        if isinstance(oa, dict) and "_value" in oa:
-            return "@" + self.literal(oa["_value"], "Component")
+        if isinstance(oa, dict) and (oa.get("_name") or oa.get(TARGET_VARIABLE_ID)):
+            return "@" + self.var(oa.get("_name"), oa.get(TARGET_VARIABLE_ID))[1:]
+        if isinstance(oa, dict) and VALUE in oa:
+            return "@" + self.literal(oa[VALUE], "Component")
         return "self"
 
     def task(self, task: Optional[dict]) -> str:
         if not isinstance(task, dict):
             return "∅"
-        t = task.get("$type", "?")
+        t = fsjson.type_name(task, "?")
         try:
             text = self._task_template(task, t)
         except (KeyError, TypeError, ValueError):
@@ -289,11 +265,7 @@ class Renderer:
         if task.get("_isDisabled"):
             text = f"[off] {text}"
         oa = task.get("overrideAgent")
-        if (
-            isinstance(oa, dict)
-            and (oa.get("_name") or oa.get("_targetVariableID") or "_value" in oa)
-            and "@" not in text
-        ):
+        if isinstance(oa, dict) and (oa.get("_name") or oa.get(TARGET_VARIABLE_ID) or VALUE in oa) and "@" not in text:
             text = f"{text} on {self.agent(task)}"
         return text
 
@@ -303,27 +275,25 @@ class Renderer:
         if not mt or self.schema is None or not self.schema.resolves(mt, by_name=True):
             return None
         try:
-            from . import fsjson
-
             obj = fsjson.loads(missing.get("_recoveryState") or "{}")
-        except ValueError:
+        except (TypeError, ValueError, RecursionError):
             return None
         if not isinstance(obj, dict):
             return None
-        obj["$type"] = self.schema.current_name(mt)
+        obj[fsjson.TYPE] = self.schema.current_name(mt)
         return obj
 
-    def _cmp(self, task: dict, field: str, t: str) -> str:
-        return COMPARE.get(self.field(task, field, self._fields(t), self._decl(t)), "==")
+    def comparison(self, task: dict, field: str, t: str) -> str:
+        return COMPARE.get(self.field(task, field, self.fields(t), self.declaration(t)), "==")
 
-    def _fields(self, t):
+    def fields(self, t):
         return self.schema.fields(t) if self.schema else {}
 
-    def _decl(self, t):
+    def declaration(self, t):
         return self.schema.find(t) if self.schema else None
 
-    def _f(self, task, name, t):
-        return self.field(task, name, self._fields(t), self._decl(t))
+    def field_value(self, task, name, t):
+        return self.field(task, name, self.fields(t), self.declaration(t))
 
     def _member(self, task: dict) -> str:
         """Member name, with ``‹T1, T2›`` when the source has several overloads of that arity."""
@@ -351,11 +321,14 @@ class Renderer:
         if not (t.startswith("NodeCanvas.Tasks.") or t.startswith("NodeCanvas.Framework.")):
             return None
         name = simple_name(t)
-        f = lambda k: self._f(task, k, t)  # noqa: E731
+        descriptor = reflection_field(t)
+        if descriptor and not isinstance(task.get(descriptor), dict):
+            return None
+        f = lambda k: self.field_value(task, k, t)  # noqa: E731
         if name == "ExecuteFunction_Multiplatform":
             call = f"{self.owner(task, task['method'])}.{self._member(task)}({self._args(task)})"
             ret = task.get("returnValue")
-            if isinstance(ret, dict) and (ret.get("_name") or ret.get("_targetVariableID")):
+            if isinstance(ret, dict) and (ret.get("_name") or ret.get(TARGET_VARIABLE_ID)):
                 return f"{self.param(ret)} = {call}"
             return call
         if name in ("CheckFunction_Multiplatform", "CheckProperty_Multiplatform"):
@@ -365,7 +338,7 @@ class Renderer:
             )
             cv = task.get("checkValue")
             val = self.param(cv) if isinstance(cv, dict) else "∅"
-            op = self._cmp(task, "comparison", t)
+            op = self.comparison(task, "comparison", t)
             if op == "==" and val == "true":
                 return call
             if op == "==" and val == "false":
@@ -390,7 +363,7 @@ class Renderer:
             m = f"{self.owner(task, task['field'])}.{_member_name(task['field'])}"
             cv = task.get("checkValue")
             val = self.param(cv) if isinstance(cv, dict) else "∅"
-            op = self._cmp(task, "comparison", t)
+            op = self.comparison(task, "comparison", t)
             if op == "==" and val in ("true", "false"):
                 return m if val == "true" else f"!{m}"
             return f"{m} {op} {val}"
@@ -399,7 +372,7 @@ class Renderer:
             return f"{f('boolVariable')} = {'!' + f('boolVariable') if mode == 'Toggle' else mode.lower()}"
         if name in ("SetFloat", "SetInt", "SetVector3"):
             op = OPERATION.get(
-                f("Operation") if ("Operation" in task or "Operation" in self._fields(t)) else f("operation"), "="
+                f("Operation") if ("Operation" in task or "Operation" in self.fields(t)) else f("operation"), "="
             )
             per = " per sec" if task.get("perSecond") else ""
             return f"{f('valueA')} {op} {f('valueB')}{per}"
@@ -412,7 +385,7 @@ class Renderer:
             a, b = f("valueA"), f("valueB")
             return a if b == "true" else (f"!{a}" if b == "false" else f"{a} == {b}")
         if name in ("CheckFloat", "CheckInt"):
-            return f"{f('valueA')} {self._cmp(task, 'checkType', t)} {f('valueB')}"
+            return f"{f('valueA')} {self.comparison(task, 'checkType', t)} {f('valueB')}"
         if name in ("CheckVariable", "CheckString", "CheckVector3"):
             return f"{f('valueA')} == {f('valueB')}"
         if name == "CheckNull":
@@ -455,10 +428,10 @@ class Renderer:
         return f" @({_coord(p.get('x', 0))},{_coord(p.get('y', 0))})"
 
     def node_label(self, node: dict) -> str:
-        t = node.get("$type", "?")
+        t = fsjson.type_name(node, "?")
         name = simple_name(t)
         title = _short_ns(t)
-        decl = self._decl(t)
+        decl = self.declaration(t)
         if decl is not None:
             disp = decl.attr_str("Name")
             if disp and simple_name(t) not in ("ActionNode", "ConditionNode"):
@@ -471,7 +444,7 @@ class Renderer:
             "_condition",
             "_actionList",
             "_conditionList",
-            "_variablesMap",
+            VARIABLE_MAP,
             "statement",
             "availableChoices",
             "childWeights",
@@ -479,25 +452,7 @@ class Renderer:
             "_actorName",
             "_actorParameterID",
         }
-        nested = None
-        for k, v in node.items():
-            if (
-                isinstance(v, dict)
-                and set(v) <= {"_value", "_name", "_targetVariableID", "_type"}
-                and k.startswith("_")
-                and k
-                in (
-                    "_subTree",
-                    "_nestedBT",
-                    "_nestedFSM",
-                    "_nestedDLG",
-                    "_subGraph",
-                    "_subFSM",
-                    "_subDialogue",
-                    "_subTree",
-                )
-            ):
-                nested = (k, v)
+        nested = next(((k, node[k]) for k in NESTED_KEYS if isinstance(node.get(k), dict)), None)
         if nested:
             skip.add(nested[0])
         if name in ("ActionNode",):
@@ -505,12 +460,10 @@ class Renderer:
         elif name in ("ConditionNode",):
             parts = ["? " + self.task(node.get("_condition"))] + parts[1:]
         else:
-            if "_condition" in node:
-                parts.append("? " + self.task(node.get("_condition")))
-            if "_action" in node:
-                parts.append(": " + self.task(node.get("_action")))
-            if "_actionList" in node:
-                parts.append(": " + self.task(node.get("_actionList")))
+            for key, declared in TASK_FIELDS.items():
+                if key in node:
+                    prefix = "? " if declared.startswith("Condition") else ": "
+                    parts.append(prefix + self.task(declared_task(node[key], declared)))
             extra = self.fields_inline(node, t, skip=skip)
             if extra:
                 parts.append(f"[{extra}]")
@@ -527,28 +480,29 @@ class Renderer:
         return " ".join(p for p in parts if p)
 
     def nested_target(self, node: dict, param: dict) -> str:
-        if param.get("_name") or param.get("_targetVariableID"):
-            return self.var(param.get("_name"), param.get("_targetVariableID"))
-        if "_value" in param:
-            return self.objref(param["_value"])
+        if param.get("_name") or param.get(TARGET_VARIABLE_ID):
+            return self.var(param.get("_name"), param.get(TARGET_VARIABLE_ID))
+        if VALUE in param:
+            return self.objref(param[VALUE])
         return "null"
 
     def vars_map(self, node: dict, param: dict) -> str:
-        vm = node.get("_variablesMap") or []
+        vm = node.get(VARIABLE_MAP) or []
         if not vm:
             return ""
-        sub_names = {}
-        if "_value" in param and self.sub_vars is not None:
-            r = self.g.ref(param["_value"])
+        sub_names: dict[str, str] = {}
+        if VALUE in param and self.sub_vars is not None:
+            r = self.g.ref(param[VALUE])
             if r is not None and not r.is_null:
                 sub_names = self.sub_vars(r) or {}
         out = []
         for m in vm:
-            sub = sub_names.get(m.get("_targetSubGraphVariableID"), m.get("_targetSubGraphVariableID", "?")[:8])
+            sid = m.get(SUBGRAPH_VARIABLE_ID) or "?"
+            sub = sub_names.get(sid, sid[:8])
             src = (
-                self.var(m.get("_name"), m.get("_targetVariableID"))
-                if (m.get("_name") or m.get("_targetVariableID"))
-                else self.literal(m.get("_value"), m.get("_type"))
+                self.var(m.get("_name"), m.get(TARGET_VARIABLE_ID))
+                if (m.get("_name") or m.get(TARGET_VARIABLE_ID))
+                else self.literal(m.get(VALUE), m.get("_type"))
             )
             r, w = m.get("_canRead", False), m.get("_canWrite", False)
             arrow = "↔" if r and w else ("→" if r else ("←" if w else "×"))
@@ -563,37 +517,6 @@ def _coord(v) -> str:
 
 def _num(v) -> str:
     return repr(v) if isinstance(v, float) else str(v)
-
-
-def _elem_type(ftype: Optional[str]) -> Optional[str]:
-    if not ftype:
-        return None
-    m = re.match(r"^(?:List|IList|IEnumerable)<(.+)>$", ftype)
-    if m:
-        return m.group(1)
-    if ftype.endswith("[]"):
-        return ftype[:-2]
-    return None
-
-
-def _bb_inner(ftype: Optional[str]) -> Optional[str]:
-    if not ftype:
-        return None
-    m = re.match(r"^BBParameter<(.+)>$", ftype)
-    return m.group(1) if m else None
-
-
-def _is_bbparam(d: dict, ftype: Optional[str]) -> bool:
-    if ftype and (ftype.startswith("BBParameter") or ftype.startswith("BBObjectParameter")):
-        return True
-    keys = {k for k in d if k != "$type"}
-    if "$type" in d and "BBParameter" not in d["$type"] and "BBObjectParameter" not in d["$type"]:
-        return False
-    return (
-        bool(keys)
-        and keys <= {"_value", "_name", "_targetVariableID", "_type"}
-        and ("_name" in keys or "_targetVariableID" in keys or "_value" in keys)
-    )
 
 
 def member_display(base_info: str) -> str:

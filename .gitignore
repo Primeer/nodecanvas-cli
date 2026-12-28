@@ -7,6 +7,8 @@ dist/
 build/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.beads.gate.lock
 .DS_Store
 
 # Local Claude Code skills (release automation)

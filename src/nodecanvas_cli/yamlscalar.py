@@ -8,6 +8,7 @@ the file is kept verbatim.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -39,13 +40,13 @@ def find_scalar(lines: List[str], key: str, start: int = 0, stop: Optional[int] 
         rest = stripped[len(key) + 1 :]
         if rest and not rest.startswith(" "):
             continue
-        rest = rest[1:] if rest.startswith(" ") else rest
+        rest = rest.lstrip(" ")
         if rest == "":
             return ScalarSpan(key, indent, i, i + 1, "", "empty")
         if rest.startswith("'"):
-            return _read_single(lines, key, indent, i, rest)
+            return _read_single(lines, key, indent, i, rest, stop)
         if rest.startswith('"'):
-            return _read_double(lines, key, indent, i, rest)
+            return _read_double(lines, key, indent, i, rest, stop)
         j = i + 1
         while j < stop and lines[j].startswith(" " * (indent + 1)) and not lines[j].lstrip(" ").startswith("- "):
             j += 1
@@ -54,7 +55,7 @@ def find_scalar(lines: List[str], key: str, start: int = 0, stop: Optional[int] 
     return None
 
 
-def _read_single(lines: List[str], key: str, indent: int, i: int, rest: str) -> ScalarSpan:
+def _read_single(lines: List[str], key: str, indent: int, i: int, rest: str, stop: int) -> ScalarSpan:
     body = rest[1:]
     raw = []
     j = i
@@ -62,17 +63,20 @@ def _read_single(lines: List[str], key: str, indent: int, i: int, rest: str) -> 
         text = body if j == i else lines[j].lstrip(" ")
         end = _closing_quote(text)
         if end is not None:
+            tail = text[end + 1 :]
+            if tail.strip() and not tail.startswith(" #"):
+                raise ValueError(f"unexpected text after quoted scalar for {key!r}")
             raw.append(text[:end])
             break
         raw.append(text)
         j += 1
-        if j >= len(lines):
+        if j >= stop:
             raise ValueError(f"unterminated single-quoted scalar for {key!r}")
     value = _fold(raw).replace("''", "'")
     return ScalarSpan(key, indent, i, j + 1, value, "single")
 
 
-def _read_double(lines: List[str], key: str, indent: int, i: int, rest: str) -> ScalarSpan:
+def _read_double(lines: List[str], key: str, indent: int, i: int, rest: str, stop: int) -> ScalarSpan:
     body = rest[1:]
     raw = []
     j = i
@@ -80,17 +84,20 @@ def _read_double(lines: List[str], key: str, indent: int, i: int, rest: str) -> 
         text = body if j == i else lines[j].lstrip(" ")
         end = _closing_double(text)
         if end is not None:
+            tail = text[end + 1 :]
+            if tail.strip() and not tail.startswith(" #"):
+                raise ValueError(f"unexpected text after quoted scalar for {key!r}")
             raw.append(text[:end])
             break
         raw.append(text)
         j += 1
-        if j >= len(lines):
+        if j >= stop:
             raise ValueError(f"unterminated double-quoted scalar for {key!r}")
     joined = ""
     for k, part in enumerate(raw):
         if k == 0:
             joined = part
-        elif joined.endswith("\\") and not joined.endswith("\\\\"):
+        elif (len(joined) - len(joined.rstrip("\\"))) % 2:
             joined = joined[:-1] + part
         else:
             joined += ("\n" if part == "" else " " + part) if part or k < len(raw) - 1 else ""
@@ -109,29 +116,56 @@ def _closing_double(text: str) -> Optional[int]:
     return None
 
 
-_DQ_ESC = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "/": "/", "0": "\0", "b": "\b", "f": "\f", " ": " "}
+_DQ_ESC = {
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "0": "\0",
+    "b": "\b",
+    "f": "\f",
+    " ": " ",
+    "a": "\a",
+    "v": "\v",
+    "e": "\x1b",
+    "_": "\xa0",
+    "N": "\x85",
+    "L": "\u2028",
+    "P": "\u2029",
+    "\t": "\t",
+}
+_ESCAPE_WIDTH = {"x": 2, "u": 4, "U": 8}
+_NEEDS_ESCAPE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ufffe\uffff]")
 
 
 def _unescape(s: str) -> str:
     out, k = [], 0
     while k < len(s):
-        ch = s[k]
-        if ch == "\\" and k + 1 < len(s):
-            nxt = s[k + 1]
-            if nxt == "u":
-                out.append(chr(int(s[k + 2 : k + 6], 16)))
-                k += 6
-                continue
-            if nxt == "x":
-                out.append(chr(int(s[k + 2 : k + 4], 16)))
-                k += 4
-                continue
-            out.append(_DQ_ESC.get(nxt, nxt))
-            k += 2
+        if s[k] != "\\":
+            out.append(s[k])
+            k += 1
             continue
-        out.append(ch)
-        k += 1
-    return "".join(out)
+        if k + 1 == len(s):
+            raise ValueError("incomplete YAML escape")
+        code = s[k + 1]
+        k += 2
+        if code in _ESCAPE_WIDTH:
+            width = _ESCAPE_WIDTH[code]
+            digits = s[k : k + width]
+            if len(digits) != width or not re.fullmatch(r"[a-fA-F0-9]+", digits):
+                raise ValueError(f"invalid YAML escape \\{code}{digits}")
+            out.append(chr(int(digits, 16)))
+            k += width
+        elif code in _DQ_ESC:
+            out.append(_DQ_ESC[code])
+        else:
+            raise ValueError(f"unknown YAML escape \\{code}")
+    result = "".join(out)
+    if re.search(r"[\ud800-\udfff]", result):
+        result = result.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+    return result
 
 
 def encode_double(key: str, key_indent: int, value: str) -> List[str]:
@@ -148,8 +182,8 @@ def encode_double(key: str, key_indent: int, value: str) -> List[str]:
             esc.append("\\r")
         elif ch == "\t":
             esc.append("\\t")
-        elif ord(ch) < 0x20:
-            esc.append("\\x%02x" % ord(ch))
+        elif _NEEDS_ESCAPE.match(ch):
+            esc.append(("\\x%02x" if ord(ch) <= 255 else "\\u%04x") % ord(ch))
         else:
             esc.append(ch)
     return [_key_prefix(key_indent, key) + ' "' + "".join(esc) + '"']
@@ -157,6 +191,8 @@ def encode_double(key: str, key_indent: int, value: str) -> List[str]:
 
 def encode(key: str, key_indent: int, value: str) -> List[str]:
     """Unity-style single-quoted folding when it decodes back exactly, else a double-quoted line."""
+    if _NEEDS_ESCAPE.search(value):
+        return encode_double(key, key_indent, value)
     lines = encode_single(key, key_indent, value)
     span = find_scalar(lines, key)
     if span is not None and span.value == value and span.end_line == len(lines):

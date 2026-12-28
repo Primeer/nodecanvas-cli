@@ -37,6 +37,22 @@ def test_owners_all(ncg):
     }
 
 
+def test_runtime_owner_is_explicit_and_limited_to_the_configured_address(ncg, project):
+    address = "Assets/Scenes/World.unity:Runner"
+    path = project / "nodecanvas-cli.json"
+    path.write_text(json.dumps({"owners": {"assigned_at_runtime": [address]}}))
+    data = json.loads(ncg("owners", "--all", "--json")[1])
+    assert data["owners_without_graph"] == []
+    assert data["owners_assigned_at_runtime"] == [address + " (FSMOwner)"]
+    assert "owner-missing-graph" not in ncg("lint")[1]
+    assert "runtime-graph" in ncg("lint", "--min", "info")[1]
+    path.write_text(json.dumps({"owners": {"assigned_at_runtime": ["Runner"]}}))
+    assert "owner-missing-graph" in ncg("lint")[1]
+    path.write_text(json.dumps({"owners": {"assigned_at_runtime": address}}))
+    code, _, err = ncg("lint")
+    assert code and "owners.assigned_at_runtime" in err
+
+
 def test_blackboards(ncg):
     _, out, _ = ncg("blackboards")
     assert (
@@ -250,3 +266,89 @@ def test_a_new_graph_is_found_in_files_scanned_before(ncg, project):
     path.write_text(path.read_text().replace(_graph_guid(project, "Talk_DT"), fresh))
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
     assert "referenced by:" in ncg("owners", "Fresh")[1]
+
+
+def test_corrupt_blackboard_reported_and_project_refactor_blocked(ncg, project):
+    path = project / "Assets/Blackboards/Shared.asset"
+    header = path.read_text().split("  _serializedBlackboard:", 1)[0]
+    graph = project / "Assets/Graphs/Bot_BT.asset"
+    before = graph.read_bytes()
+    for data in ("{bad}", '{"_variables":{"Reach":42}}', '{"_variables":{"Reach":{"_name":[]}}}'):
+        path.write_text(header + f"  _serializedBlackboard: '{data}'\n")
+        code, out, err = ncg("blackboards", "--json")
+        assert code == 0 and "Shared.asset#11400000" in err
+        assert {b["kind"] for b in json.loads(out)} == {"global", "blackboard"}
+        code, out, _ = ncg("lint", "--json")
+        issues = [i["graph"] for i in json.loads(out) if i["code"] == "unreadable-owner"]
+        assert code == 1 and issues == ["Assets/Blackboards/Shared.asset#11400000"]
+        code, _, err = ncg("refactor", "rename-member", "Bot.Attack", "Charge")
+        assert code == 1 and "incomplete project scan" in err
+        assert graph.read_bytes() == before
+
+
+def test_broken_owner_does_not_hide_other_components(ncg, project):
+    path = project / "Assets/Prefabs/Guard.prefab"
+    path.write_text(path.read_text().replace('{"_targetVariableID"', "{broken", 1))
+    code, out, err = ncg("blackboards")
+    assert code == 0 and "Guard.prefab#1003" in err
+    assert "$Home dist: float" in out
+    assert "unreadable-owner" in ncg("lint", "--json")[1]
+
+
+def test_indented_serialized_variables_take_priority(ncg, project):
+    path = project / "Assets/Blackboards/Shared.asset"
+    path.write_text(
+        path.read_text()
+        + "  _serializedVariables:\n"
+        + """    - _json: '{"_name":"Radius","_value":1.5}'\n"""
+        + "      _references: []\n"
+    )
+    code, out, err = ncg("blackboards", "--json")
+    assert code == 0 and not err
+    bb = next(b for b in json.loads(out) if b["kind"] == "asset")
+    assert list(bb["variables"]) == ["Radius"]
+
+
+def test_serialized_variables_use_their_own_reference_tables(ncg, project):
+    path = project / "Assets/Blackboards/Shared.asset"
+    # A component may store only per-variable pairs, without the legacy shared blob.
+    data = path.read_text().split("  _serializedBlackboard:")[0] + "  _serializedVariables:\n"
+    for name, target in (("First", "Sub_BT"), ("Second", "Bot_BT")):
+        var = {
+            "_name": name,
+            "_value": 1,
+            "$type": "NodeCanvas.Framework.Variable`1[[NodeCanvas.BehaviourTrees.BehaviourTree, NodeCanvas]]",
+        }
+        data += f"  - _json: '{json.dumps(var)}'\n    _references:\n    - {{fileID: 0}}\n"
+        data += "    - {fileID: 11400000, guid: " + _graph_guid(project, target) + ", type: 2}\n"
+    path.write_text(data)
+    code, out, err = ncg("blackboards")
+    assert code == 0, err
+    assert "$First: BehaviourTree = Sub_BT" in out
+    assert "$Second: BehaviourTree = Bot_BT" in out
+
+
+def test_asset_references_check_file_id_and_keep_addressables(ncg, project):
+    _add_bot_data(project)
+    args = ("owners", "Talk_DT", "--json")
+    before = json.loads(ncg(*args)[1])["referenced_by"]
+    assert len(before) == 4
+    path = project / "Assets/Graphs/Talk_DT.asset"
+    text = path.read_text()
+    path.write_text(text.replace("&11400000", "&11400001"))
+    after = json.loads(ncg(*args)[1])["referenced_by"]
+    assert [r["field"] for r in after] == ["addressable.m_AssetGUID"]
+    path.write_text(text)
+    assert json.loads(ncg(*args)[1])["referenced_by"] == before
+
+
+def test_other_graph_field_in_an_owner_prefab_remains_visible(ncg, project):
+    path = project / "Assets/Prefabs/Guard.prefab"
+    guid = _graph_guid(project, "Patrol_BT")
+    path.write_text(
+        path.read_text() + "--- !u!114 &2000\nMonoBehaviour:\n  m_GameObject: {fileID: 1001}\n"
+        "  m_EditorClassIdentifier: Demo::Demo.Brain\n"
+        f"  _graph: {{fileID: 11400000, guid: {guid}, type: 2}}\n"
+    )
+    rows = json.loads(ncg("owners", "Patrol_BT", "--json")[1])["referenced_by"]
+    assert [(r["object"], r["field"]) for r in rows] == [("Guard (Brain)", "_graph")]

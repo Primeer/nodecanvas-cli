@@ -87,3 +87,27 @@ def test_folded_lines_never_end_in_a_space():
 def test_fsjson_keeps_infinity_and_nan():
     src = '{"a":Infinity,"b":-Infinity,"c":NaN}'
     assert fsjson.dumps(fsjson.loads(src)) == src
+
+
+def test_yaml_double_quoted_escapes_and_wrapping():
+    span = find_scalar([r'  k: "\U0001F980 \x41 \N \L \P \e \a \v \_ \uD83E\uDD80"'], "k")
+    assert span.value == "🦀 A \x85 \u2028 \u2029 \x1b \a \v \xa0 🦀"
+    span = find_scalar(['  k: "before' + "\\" * 3, '    after"'], "k")
+    assert span.value == "before\\after"
+
+
+def test_invalid_escape_sequences_and_duplicated_json_keys_rejected():
+    import pytest
+
+    for bad in (r'k: "\q"', r'k: "\u12"', r'k: "\xA"', r'k: "\U00110000"', 'k: "ok"end', "k: 'ok'end"):
+        with pytest.raises(ValueError):
+            find_scalar([bad], "k")
+    with pytest.raises(ValueError):
+        fsjson.loads('{"nodes":[1], "nodes":[]}')
+
+
+def test_yaml_controls_and_line_separators_are_escaped():
+    for char in ("\x00", "\x07", "\r", "\x85", "\u2028", "\u2029"):
+        text = "before" + char + "after"
+        value, lines = roundtrip(text)
+        assert value == text and char not in "".join(lines)

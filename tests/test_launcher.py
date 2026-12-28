@@ -61,7 +61,7 @@ def test_skips_old_python(tmp_path):
     shims = tmp_path / "shims"
     shims.mkdir()
     old = shims / "python3"
-    old.write_text("#!/bin/sh\n[ \"$1\" = -c ] && exit 1\necho old python used >&2\nexit 3\n")
+    old.write_text('#!/bin/sh\n[ "$1" = -c ] && exit 1\necho old python used >&2\nexit 3\n')
     old.chmod(0o755)
     (shims / "python3.11").symlink_to(sys.executable)
     r = run(BIN, {"PATH": f"{shims}{os.pathsep}{tools_dir(tmp_path)}"})
@@ -100,3 +100,13 @@ def test_plugin_dir_with_spaces(tmp_path):
         r = run(launcher)
         assert r.returncode == 0, r.stderr
         assert __version__ in r.stdout
+
+
+@pytest.mark.parametrize("launcher", [BIN, SCRIPTS])
+def test_bundled_package_takes_precedence_over_project_files(tmp_path, monkeypatch, launcher):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "nodecanvas_cli.py").write_text('print("unrelated project module")\n')
+    (tmp_path / "json.py").write_text('print("unrelated project json")\n')
+    result = run(launcher, python=sys.executable)
+    assert result.returncode == 0, result.stderr
+    assert __version__ in result.stdout and "unrelated" not in result.stdout

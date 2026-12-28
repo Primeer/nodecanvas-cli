@@ -8,375 +8,100 @@ warnings, Missing wrappers that survived loading, and console messages logged me
 
 from __future__ import annotations
 
+import hashlib
 import json
-import os
 import re
-import shutil
-import subprocess
 import sys
-import tempfile
-import time
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
-from .container import Slot
-from .lint import changed_slots_with_parents, static_issues
-from .model import Graph, walk
+from . import fsjson
+from .bindings import reflected_calls, saved_binding_losses
+from .container import ContainerError, Slot, UnityFile
+from .csharp import scan
+from .lint import static_issues
+from .model import Graph, GraphError, walk
+from .unity import (
+    Editor,
+    GraphSnapshot,
+    Target,
+    UnityFailed,
+    UnityUnavailable,
+    cs_string,
+    graph_parameters,
+    read_report,
+    render_snippet,
+    target_of,
+    unity_executable,
+)
 
 SNIPPET = Path(__file__).with_name("unity_verify.cs.txt")
-BUSY = "return EditorApplication.isCompiling || EditorApplication.isUpdating;"
 # Warnings the NodeCanvas editor shows for a graph asset viewed without an owner; not a defect of the graph.
 CONTEXT_WARNINGS = ("target agent is null",)
 STATUS_TEXT = {
+    "unresolved-reference": "Unity cannot resolve an object reference in the file",
     "not-loaded": "Unity could not load the asset as a NodeCanvas graph",
     "deserialize-failed": "NodeCanvas failed to deserialize the graph",
-    "owner-not-found": "no GraphOwner with this file id in the prefab",
+    "owner-not-found": "no GraphOwner with this file id in the prefab or scene",
+    "compilation-failed": "Unity script compilation failed. See the Editor console",
+    "editor-busy": "Unity began compiling or importing again. Retry after it finishes",
     "scene-not-open": "skipped: the scene is not open in the Editor",
     "exception": "verification threw an exception",
 }
 
 
-# Exit codes of the Unity CLI worth waiting out: no Editor answered, the request ran out of time, it is busy
-# (loading, compiling, reloading scripts, Safe Mode).
-TRANSIENT = {12, 14, 17}
-BAD_ARGS = 2
-COMMAND_FAILED = 6
-COMMAND_MISSING = 13
-AWAITING_INPUT = 18
-# com.unity.pipeline 1.0.0-pre.1 removed `script eval_file`: `script eval --file` takes its place, with the timeout
-# in seconds, and the result comes back as the bare value instead of an object.
-EVAL_FILE_PIPELINE = (1, 0, 0)
-DIALOG_HINT = (
-    "answer it in the Editor, or list it with `unity command editor dialog` and press a button with "
-    "`unity command editor dialog answer <id> <button>`"
-)
-
-
-class UnityUnavailable(Exception):
-    """The Editor cannot be reached, or is not ready yet."""
-
-    def __init__(self, message: str, code: Optional[int] = None):
-        super().__init__(message)
-        self.code = code
-
-
-class UnityFailed(Exception):
-    """The Editor answered, but the verification snippet did not run."""
-
-
-class CommandMissing(UnityFailed):
-    """The Editor answered, but its Pipeline package has no such command, or not with these parameters."""
-
-
-# ---------------------------------------------------------------------------- CLI transport
-
-
-def unity_executable() -> Optional[str]:
-    return os.environ.get("NODECANVAS_CLI_UNITY") or shutil.which("unity")
-
-
-def _find(obj, pred):
-    """First value in a nested JSON structure for which ``pred(key, value)`` holds."""
-    stack = [(None, obj)]
-    while stack:
-        k, v = stack.pop(0)
-        if pred(k, v):
-            return v
-        if isinstance(v, dict):
-            stack.extend(v.items())
-        elif isinstance(v, list):
-            stack.extend((None, x) for x in v)
-    return None
-
-
-def _result(doc):
-    """The value a command returned: bare on Pipeline 1.0 (``--result-only``), wrapped in envelopes before."""
-    while isinstance(doc, dict):
-        if "result" in doc:
-            doc = doc["result"]
-        elif isinstance(doc.get("data"), dict):
-            doc = doc["data"]
-        else:
-            break
-    return doc
-
-
-def _error_code(doc) -> str:
-    errors = doc.get("errors") if isinstance(doc, dict) else None
-    if isinstance(errors, list) and errors and isinstance(errors[0], dict):
-        return str(errors[0].get("code") or "")
-    return ""
-
-
-def _messages(doc) -> str:
-    errors = _find(doc, lambda k, v: k == "errors" and isinstance(v, list) and v) or []
-    texts = [e.get("message") or e.get("code") for e in errors if isinstance(e, dict)]
-    for key in ("error", "errorDetails"):
-        v = _find(doc, lambda k, x: k == key and isinstance(x, str) and x)
-        if v:
-            texts.append(v)
-    return "; ".join(t for t in texts if t)
-
-
-def _diagnostics(doc, text: str = "") -> List[str]:
-    """Compile errors of the snippet: ``diagnostics`` objects (Pipeline < 1.0) or ``line L, col C: error …`` lines."""
-    diags = _find(doc, lambda k, v: k == "diagnostics" and isinstance(v, list) and v) or []
-    out = []
-    for d in diags:
-        if isinstance(d, dict) and str(d.get("severity", "")).lower() == "error":
-            out.append(f"line {d.get('line', '?')}: {d.get('message', '')}")
-    if not out:
-        out = [m.strip() for m in re.findall(r"line \d+, col \d+: [^\n;]*error[^\n]*", text)]
-    if not out and "COMPILATION_ERROR" in text:
-        out = [text.strip().splitlines()[-1]]
-    return out
-
-
-def pipeline_version(project: Path) -> Optional[Tuple[int, int, int]]:
-    """Version of the project's com.unity.pipeline from its package lock (or manifest), if it names one."""
-    for name in ("packages-lock.json", "manifest.json"):
-        try:
-            deps = json.loads((project / "Packages" / name).read_text(encoding="utf-8")).get("dependencies", {})
-        except (OSError, ValueError, AttributeError):
-            continue
-        v = deps.get("com.unity.pipeline") if isinstance(deps, dict) else None
-        if isinstance(v, dict):
-            v = v.get("version")
-        m = re.match(r"(\d+)\.(\d+)\.(\d+)", v) if isinstance(v, str) else None
-        if m:
-            return int(m.group(1)), int(m.group(2)), int(m.group(3))
-    return None
-
-
-def _status_rows(status) -> list:
-    data = status.get("data") if isinstance(status, dict) else None
-    if not isinstance(data, dict):
-        return []
-    rows = data.get("items") or data.get("instances") or []
-    return rows if isinstance(rows, list) else []
-
-
-def _compile_error_text(e) -> str:
-    if not isinstance(e, dict):
-        return str(e)
-    where = e.get("file")
-    if where and e.get("line") is not None:
-        where += f"({e.get('line')},{e.get('column', 1)})"
-    text = " ".join(str(x) for x in (e.get("code"), e.get("message")) if x)
-    return f"{where}: {text}" if where else text or str(e)
-
-
-class Editor:
-    def __init__(self, exe: str, project: Path, timeout: float):
-        self.exe = exe
-        self.project = project
-        self.timeout = timeout
-        version = pipeline_version(project)
-        # True: `eval_file` (Pipeline < 1.0); False: `script eval --file`; None: unknown, try the new form first
-        self.legacy: Optional[bool] = None if version is None else version < EVAL_FILE_PIPELINE
-
-    def command(self, name: str, *args: str, timeout: Optional[float] = None):
-        """Run ``unity command <name> <args>``; returns what the command returned (``_result`` unwraps it).
-
-        ``name`` may hold the group (``"script eval"``). The CLI's own options go before ``args``, which may hold a
-        ``--`` fence for the command's parameters."""
-        t = max(1, int(timeout or self.timeout))
-        argv = [
-            self.exe,
-            "command",
-            *name.split(),
-            "--project-path",
-            str(self.project),
-            "--result-only",
-            "--no-banner",
-            "--non-interactive",
-            "--timeout",
-            str(t),
-            "--caller",
-            "plugin",
-            "--skill",
-            "nodecanvas-cli",
-            *args,
-        ]
-        try:
-            p = subprocess.run(argv, capture_output=True, text=True, timeout=t + 30)
-        except FileNotFoundError as e:
-            raise UnityUnavailable(f"cannot run {self.exe}: {e}") from e
-        except subprocess.TimeoutExpired as e:
-            raise UnityFailed(f"unity command {name} did not answer in {t} s") from e
-        try:
-            doc = json.loads(p.stdout) if p.stdout.strip() else None
-        except ValueError:
-            doc = p.stdout.strip()
-        envelope_failed = isinstance(doc, dict) and doc.get("success") is False
-        if p.returncode == 0 and not envelope_failed:
-            return doc
-        code = _error_code(doc)
-        msg = _messages(doc) or (p.stderr.strip().splitlines() or [f"exit code {p.returncode}"])[-1]
-        diags = _diagnostics(doc, msg + "\n" + p.stderr)
-        if diags:
-            raise UnityFailed("the verification snippet does not compile in this project: " + "; ".join(diags[:5]))
-        if p.returncode == AWAITING_INPUT:
-            raise UnityFailed(f"a dialog in the Editor waits for an answer ({DIALOG_HINT}): {msg}")
-        if p.returncode == COMMAND_MISSING or code in ("REMOTE_COMMAND_NOT_FOUND", "INVALID_COMMAND_ARGS"):
-            raise CommandMissing(msg)
-        if code == "EDITOR_NOT_READY":
-            raise UnityUnavailable(msg, 17)  # busy after the CLI's own retries: worth waiting out
-        if p.returncode == BAD_ARGS:
-            raise UnityFailed(f"the Unity CLI rejected the call (`unity upgrade` updates it): {msg}")
-        if p.returncode == COMMAND_FAILED and code not in ("EDITOR_UNREACHABLE",):
-            raise UnityFailed(f"unity command {name} failed in the Editor: {msg}")
-        raise UnityUnavailable(msg, p.returncode)
-
-    def eval(self, code: str, timeout: Optional[float] = None):
-        return _result(self.command("script eval", code, timeout=timeout))
-
-    def eval_file(self, path: str, timeout: float):
-        """Run a C# file in the Editor: ``script eval --file`` (Pipeline 1.0), else the older ``eval_file``."""
-        if not self.legacy:
-            try:
-                return self.command(
-                    "script eval", "--", "--file", path, "--timeout", str(max(1, int(timeout))), timeout=timeout
-                )
-            except CommandMissing as e:
-                if self.legacy is False:
-                    raise CommandMissing(
-                        f"the project's com.unity.pipeline cannot run a C# file ({e}); "
-                        "`unity pipeline upgrade` updates it"
-                    ) from e
-                self.legacy = True
-        ms = str(int(timeout * 1000))
-        try:
-            return self.command("script eval_file", path, ms, timeout=timeout)
-        except CommandMissing:
-            try:
-                return self.command("eval_file", path, ms, timeout=timeout)
-            except CommandMissing as e:
-                raise CommandMissing(
-                    f"the project's com.unity.pipeline has no command to run a C# file ({e}); "
-                    "`unity pipeline upgrade` updates it"
-                ) from e
-
-    def _status(self, *args: str, timeout: float = 30) -> dict:
-        """``unity status`` for this project; it reads the Editor's state without connecting to it."""
-        argv = [self.exe, "status", "--project-path", str(self.project), *args, "--json", "--no-banner"]
-        argv.append("--non-interactive")
-        try:
-            p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout + 30)
-            doc = json.loads(p.stdout) if p.stdout.strip() else {}
-            return doc if isinstance(doc, dict) else {}
-        except (OSError, subprocess.TimeoutExpired, ValueError):
-            return {}
-
-    def _editor_open(self, status: dict) -> bool:
-        """The project has an Editor: listed by ``unity status`` or holding Unity's lock on the project."""
-        count = _find(status, lambda k, v: k == "count" and isinstance(v, int))
-        return bool(_status_rows(status)) or bool(count) or (self.project / "Temp" / "UnityLockfile").exists()
-
-    def connect(self, limit: float, log=None) -> None:
-        """First contact. An Editor that is compiling or reloading scripts (right after `unity recompile`, say)
-        drops its Pipeline connection for a while, which is not the same as no Editor at all: wait for that one."""
-        deadline = time.monotonic() + limit
-        noted = False
-        while True:
-            try:
-                self.refresh()
-                return
-            except UnityUnavailable as e:
-                status = self._status()
-                code = _error_code(status)
-                errors = _find(status, lambda k, v: k == "compileErrors" and isinstance(v, list) and v)
-                if errors or code == "STATUS_SAFE_MODE":
-                    texts = [_compile_error_text(x) for x in (errors or [])[:5]] or ["see the Editor log"]
-                    raise UnityFailed("the Editor is in Safe Mode, scripts do not compile: " + "; ".join(texts)) from e
-                if code.startswith("STATUS_BLOCKED_BY_DIALOG"):
-                    dialogs = _find(status, lambda k, v: k == "dialogs" and isinstance(v, list) and v) or []
-                    titles = [d.get("title") for d in dialogs if isinstance(d, dict) and d.get("title")]
-                    what = f" ({', '.join(titles)})" if titles else ""
-                    raise UnityFailed(f"a dialog in the Editor waits for an answer{what}: {DIALOG_HINT}") from e
-                pending = code == "STATUS_PIPELINE_LOAD_PENDING"
-                listed = bool(_status_rows(status)) or bool(
-                    _find(status, lambda k, v: k == "count" and isinstance(v, int))
-                )
-                if not (self._editor_open(status) or pending) or time.monotonic() > deadline:
-                    if pending:
-                        raise UnityUnavailable(
-                            f"{e}; the Editor has not loaded com.unity.pipeline yet "
-                            "(restart it; Unity 6000.5.0 to 6000.5.2 cannot start the package)",
-                            e.code,
-                        ) from e
-                    raise
-                if noted and listed and e.code not in TRANSIENT:
-                    raise  # it is there and ready, and this is not about being busy
-                if log is not None and not noted:
-                    log("the Editor is not answering yet (compiling or reloading scripts?), waiting…")
-                noted = True
-                left = max(1, int(deadline - time.monotonic()))
-                if self._status("--until-ready", "--timeout", str(left), timeout=left).get("success") is not True:
-                    time.sleep(1.0)
-
-    def busy(self) -> bool:
-        return self.eval(BUSY, timeout=60) is True
-
-    def refresh(self) -> None:
-        self.eval("AssetDatabase.Refresh(); " + BUSY, timeout=120)
-
-    def wait_ready(self, limit: float, log=None) -> None:
-        """Wait until the Editor is neither compiling nor importing; a domain reload drops the connection
-        for a while, so failures after the first successful call count as "busy"."""
-        deadline = time.monotonic() + limit
-        noted = False
-        while True:
-            try:
-                if not self.busy():
-                    return
-            except (UnityUnavailable, UnityFailed):
-                pass
-            if time.monotonic() > deadline:
-                raise UnityFailed(f"the Editor is still compiling or importing after {int(limit)} s")
-            if log is not None and not noted:
-                log("waiting for the Editor to finish compiling/importing…")
-                noted = True
-            time.sleep(1.0)
-
-
-# ---------------------------------------------------------------------------- snippet
-
-
-def _cs(s: str) -> str:
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
-def build_snippet(targets: Iterable[Tuple[str, str]], resave: bool) -> str:
-    text = SNIPPET.read_text(encoding="utf-8")
-    items = ", ".join(f"new string[] {{ {_cs(p)}, {_cs(a)} }}" for p, a in targets)
-    return text.replace("/*TARGETS*/", items).replace("/*RESAVE*/", "true" if resave else "false")
+def build_snippet(
+    targets: Iterable[Target],
+    resave: bool,
+    snapshots: Optional[Dict[Target, GraphSnapshot]] = None,
+    checks: Optional[Dict[Target, Tuple[int, int, bool]]] = None,
+    file_hashes: Optional[Dict[str, str]] = None,
+) -> str:
+    targets = list(targets)
+    expected = [(checks or {}).get(t, (-1, -1, False)) for t in targets]
+    return render_snippet(
+        SNIPPET,
+        RESAVE="true" if resave else "false",
+        **graph_parameters(targets, snapshots),
+        FILE_HASHES=", ".join(cs_string((file_hashes or {}).get(path, "")) for path, _ in targets),
+        NODE_COUNTS=", ".join(str(n) for n, _, _ in expected),
+        VARIABLE_COUNTS=", ".join(str(v) for _, v, _ in expected),
+        CAN_RESAVE=", ".join("true" if ok else "false" for _, _, ok in expected),
+    )
 
 
 def parse_report(doc) -> dict:
-    def is_report(k, v):
-        if isinstance(v, dict) and v.get("nodecanvas_cli_verify") == 1:
-            return True
-        return isinstance(v, str) and v.lstrip().startswith('{"nodecanvas_cli_verify"')
-
-    found = _find(doc, is_report)
-    if found is None:
-        raise UnityFailed("the Editor returned no verification report")
-    return json.loads(found) if isinstance(found, str) else found
+    report = read_report(doc, "nodecanvas_cli_verify", "verification")
+    windows = report.get("windows", [])
+    if not isinstance(windows, list) or not all(isinstance(w, str) for w in windows):
+        raise UnityFailed("invalid verification report: editor windows")
+    for row in report["graphs"]:
+        for key, fields in (("issues", ("severity", "at", "text")), ("console", ("type", "text"))):
+            entries = row.get(key, [])
+            if not isinstance(entries, list) or any(
+                not isinstance(item, dict) or any(not isinstance(item.get(field), str) for field in fields)
+                for item in entries
+            ):
+                raise UnityFailed(f"invalid verification report: {key} for {row['path']}")
+        if type(row.get("saved", False)) is not bool or any(
+            item.get("code") is not None and not isinstance(item["code"], str) for item in row.get("issues", [])
+        ):
+            raise UnityFailed("invalid verification report: saved flag or issue code")
+        if any(item["severity"] not in ("error", "warning", "info") for item in row.get("issues", [])):
+            raise UnityFailed("invalid verification report: issue severity")
+        if row["status"] == "ok" and any(type(row.get(k)) is not int for k in ("nodes", "variables", "prime")):
+            raise UnityFailed("invalid verification report: missing node or variable counts")
+    return report
 
 
 # ---------------------------------------------------------------------------- command
 
 
-def target_of(slot: Slot) -> Tuple[str, str]:
-    return slot.path, (slot.anchor or "") if slot.bound else ""
-
-
 def _missing_wrappers(g: Graph) -> int:
     """Missing* wrappers saved in the file (variables, nodes, tasks)."""
-    n = sum(1 for v in g.variables.values() if "MissingVariableType" in v.get("$type", ""))
+    n = sum(1 for v in g.variables.values() if "MissingVariableType" in fsjson.type_name(v))
     for owner in list(g.nodes) + list(g.connections):
-        n += sum(1 for _, d in walk(owner) if "Framework.Internal.Missing" in (d.get("$type") or ""))
+        n += sum(1 for _, d in walk(owner) if "Framework.Internal.Missing" in (fsjson.type_name(d)))
     return n
 
 
@@ -405,7 +130,7 @@ def _console(entries: List[dict], verbose: bool) -> List[Tuple[str, str]]:
     sev = {"Error": "error", "Exception": "error", "Assert": "error", "Warning": "warning"}
     out, seen = [], set()
     for e in entries:
-        s = sev.get(e.get("type"), "info")
+        s = sev.get(e.get("type", ""), "info")
         if s == "info" and not verbose:
             continue
         text = re.sub(r"</?b>", "", (e.get("text") or "").strip().split("\n")[0])
@@ -419,16 +144,57 @@ def _console(entries: List[dict], verbose: bool) -> List[Tuple[str, str]]:
     return out
 
 
-def _run_snippet(editor: Editor, path: str, timeout: float, deadline: float, log) -> dict:
-    """The snippet file, again after a wait if a script reload took the Editor away in the meantime."""
-    while True:
+def _changed_slots(ws, quiet: bool) -> List[Slot]:
+    paths = ws.changed_paths()
+    affected_types: set[str] = set()
+    for path in sorted(paths):
+        if not path.endswith(".cs") or not path.startswith(("Assets/", "Packages/")):
+            continue
+        old = ws.head_bytes(path)
         try:
-            return editor.eval_file(path, timeout)
-        except UnityUnavailable as e:
-            left = deadline - time.monotonic()
-            if e.code not in TRANSIENT or left <= 0:
-                raise
-            editor.wait_ready(left, log)
+            current = ws.project.abs(path).read_bytes()
+        except OSError:
+            current = None
+        for source in (old, current):
+            if source is not None:
+                affected_types.update(decl.full_name for decl in scan(source.decode("utf-8-sig", "replace"), path))
+
+    selected = {s.address for s in ws.slots if s.path in paths}
+    if affected_types:
+        matches = {}
+        for graph in ws.all_graphs():
+            for call in reflected_calls(graph):
+                declaring = call.member[0]
+                if declaring not in matches:
+                    decl = ws.schema.find(declaring)
+                    matches[declaring] = declaring in affected_types or (
+                        decl is not None and any(base.full_name in affected_types for base in ws.schema.chain(decl))
+                    )
+                if matches[declaring]:
+                    selected.add(graph.loaded.slot.address)
+                    break
+    slots = [s for s in ws.slots if s.address in selected]
+    parents = ws.parents_of(slots) if slots else []
+    if parents and not quiet:
+        print(f"also checking {len(parents)} parent graph(s) of changed subgraphs", file=sys.stderr)
+    return slots + parents
+
+
+def _saved_losses(ws, graph: Graph, head_files: dict):
+    slot = graph.loaded.slot
+    if slot.path not in head_files:
+        head_files[slot.path] = ws.head_bytes(slot.path)
+    data = head_files[slot.path]
+    if data is None:
+        return []
+    try:
+        old = UnityFile(ws.project.abs(slot.path), slot.path, data)
+        matches = [s for s in old.slots() if s.graph_key == slot.graph_key and s.anchor == slot.anchor]
+        if len(matches) == 1:
+            return list(saved_binding_losses(Graph(old.load(matches[0])), graph))
+    except (ContainerError, GraphError, ValueError):
+        pass
+    return []
 
 
 def cmd_verify(ws, a) -> int:
@@ -442,9 +208,15 @@ def cmd_verify(ws, a) -> int:
         print("error: name graphs or pass --changed, not both", file=sys.stderr)
         return 2
     if a.changed:
-        slots = changed_slots_with_parents(ws, quiet=a.json)
+        slots = _changed_slots(ws, quiet=a.json)
+        if a.kind:
+            slots = [s for s in slots if ws.load(s).kind == a.kind]
         if not slots:
-            print("no changed graphs (git diff HEAD + untracked files)")
+            print(
+                json.dumps({"unity": None, "graphs": []})
+                if a.json
+                else "no changed graphs (git diff HEAD + untracked files)"
+            )
             return 0
     elif a.graphs:
         slots = [ws.find(q, a.kind) for q in a.graphs]
@@ -462,6 +234,25 @@ def cmd_verify(ws, a) -> int:
     if exe is None:
         print("error: the Unity CLI (`unity`) is not on PATH; install it or set NODECANVAS_CLI_UNITY", file=sys.stderr)
         return 2
+    # Retain the working-tree state even if Unity reserializes the asset.
+    before = {}
+    snapshots = {}
+    file_hashes = {}
+    head_files: Dict[str, Optional[bytes]] = {}
+    history_losses = {}
+    checks = {}
+    static = {}
+    for slot in slots:
+        graph = ws.load(slot)
+        before[slot.address] = graph
+        snapshots[target_of(slot)] = GraphSnapshot.capture(graph)
+        if a.resave and not slot.bound:
+            file_hashes[slot.path] = hashlib.sha256(graph.loaded.file.original).hexdigest()
+        history_losses[slot.address] = _saved_losses(ws, graph, head_files)
+        static[slot.address] = static_issues(ws, graph)
+        eligible = not history_losses[slot.address] and not any(i.severity == "error" for i in static[slot.address])
+        checks[target_of(slot)] = len(graph.nodes), len(graph.variables), eligible
+
     editor = Editor(exe, ws.project.root, a.timeout)
     log = lambda m: print(m, file=sys.stderr)  # noqa: E731
     try:
@@ -476,17 +267,9 @@ def cmd_verify(ws, a) -> int:
             file=sys.stderr,
         )
         return 2
-    deadline = time.monotonic() + a.timeout
     try:
-        editor.wait_ready(a.timeout, log)
-        fd, tmp = tempfile.mkstemp(prefix="nodecanvas_cli_verify_", suffix=".cs")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(build_snippet([target_of(s) for s in slots], a.resave))
-            doc = _run_snippet(editor, tmp, a.timeout, deadline, log)
-        finally:
-            os.unlink(tmp)
-        report = parse_report(doc)
+        snippet = build_snippet([target_of(s) for s in slots], a.resave, snapshots, checks, file_hashes)
+        report = parse_report(editor.run(snippet, log, retry=not a.resave))
     except UnityUnavailable as e:
         print(f"error: the Unity Editor stopped answering: {e}", file=sys.stderr)
         return 2
@@ -495,27 +278,27 @@ def cmd_verify(ws, a) -> int:
         return 1
 
     by_target = {(r.get("path"), r.get("anchor") or ""): r for r in report.get("graphs", [])}
+    if by_target.keys() != snapshots.keys():
+        print("error: the Unity verification report did not match the requested graphs", file=sys.stderr)
+        return 1
     rows = []
     failed = False
     for s in slots:
-        r = by_target.get(target_of(s), {"status": "not-reported", "issues": [], "console": []})
-        try:
-            g = ws.load(s)
-        except Exception:  # noqa: BLE001 - the file may be unreadable for nodecanvas-cli but fine for Unity
-            g = None
-        issues = [
-            (i["severity"], i["at"], i["text"])
-            for i in r.get("issues", [])
-            if not any(w in i.get("text", "") for w in CONTEXT_WARNINGS)
-        ]
-        issues = [
-            ("error" if t.startswith("* ") else sev, at, t[2:] if t.startswith("* ") else t) for sev, at, t in issues
-        ]
-        if g is not None and r.get("status") == "ok":
-            issues += _compare(g, r)
-        if g is not None:
-            # what Unity cannot see: types that convert (through GetComponent, say) and still deliver nothing
-            issues += [(i.severity, i.at, f"[{i.code}] {i.message}") for i in static_issues(ws, g)]
+        r = by_target[target_of(s)]
+        g = before[s.address]
+        issues = []
+        for issue in r.get("issues", []):
+            msg = issue["text"]
+            if not issue.get("code") and any(w in msg for w in CONTEXT_WARNINGS):
+                continue
+            sev = issue["severity"]
+            if msg.startswith("* "):
+                sev, msg = "error", msg[2:]
+            issues.append((sev, issue["at"], msg, issue.get("code")))
+        if r["status"] == "ok":
+            issues += [(sev, at, msg, None) for sev, at, msg in _compare(g, r)]
+        issues += [(i.severity, i.at, f"[{i.code}] {i.message}", i.code) for i in static[s.address]]
+        issues += [("error", at, msg, "lost-binding") for at, msg in history_losses.get(s.address, [])]
         console = _console(r.get("console", []), a.verbose)
         status = r.get("status", "?")
         bad = (
@@ -532,7 +315,10 @@ def cmd_verify(ws, a) -> int:
                 "variables": r.get("variables"),
                 "prime": r.get("prime"),
                 "saved": r.get("saved", False),
-                "issues": [{"severity": i[0], "at": i[1], "message": i[2]} for i in issues],
+                "issues": [
+                    {**{"severity": sev, "at": at, "message": msg}, **({"code": code} if code else {})}
+                    for sev, at, msg, code in issues
+                ],
                 "console": [{"severity": c[0], "message": c[1]} for c in console],
                 "ok": not bad,
             }
@@ -546,18 +332,25 @@ def cmd_verify(ws, a) -> int:
             "close it if it shows one of these graphs, it may hold stale data"
         )
     for row in rows:
-        mark = "skip" if row["status"] == "scene-not-open" else ("ok  " if row["ok"] else "FAIL")
+        mark = "FAIL" if not row["ok"] else ("skip" if row["status"] == "scene-not-open" else "ok  ")
         if row["status"] == "ok":
             detail = f"nodes={row['nodes']} vars={row['variables']}" + (" resaved" if row["saved"] else "")
         else:
             detail = STATUS_TEXT.get(row["status"], row["status"])
         print(f"{mark} {row['graph']}  {detail}")
         for i in row["issues"]:
-            print(f"  {i['severity']:<7} {i['at']:<10} {i['message']}")
+            label = f"[{i['code']}] " if i.get("code") else ""
+            if i["message"].startswith(label):
+                label = ""
+            print(f"  {i['severity']:<7} {i['at']:<10} {label}{i['message']}")
         for c in row["console"]:
             print(f"  {c['severity']:<7} {'console':<10} {c['message']}")
-    bad = sum(1 for r in rows if not r["ok"])
-    print(f"{len(rows)} graphs verified in Unity {report.get('unity', '?')}: {bad} with problems")
+    bad_count = sum(1 for r in rows if not r["ok"])
+    skipped = sum(1 for r in rows if r["status"] == "scene-not-open")
+    checked = len(rows) - skipped
+    noun = "graph" if checked == 1 else "graphs"
+    summary = f"{checked} {noun} checked in Unity {report.get('unity', '?')}, {bad_count} with problems"
+    print(f"{summary}, {skipped} skipped" if skipped else summary)
     return 1 if failed else 0
 
 
@@ -565,11 +358,13 @@ def register(sub) -> None:
     s = sub.add_parser("verify", help="load graphs in the open Unity Editor and report NodeCanvas errors")
     s.add_argument("graphs", nargs="*", help="graphs to verify")
     s.add_argument("--unity", action="store_true", help="run the check in the open Unity Editor (required)")
-    s.add_argument("--changed", action="store_true", help="verify graphs in files changed since HEAD (git)")
+    s.add_argument(
+        "--changed", action="store_true", help="verify edited graphs and graphs affected by C# edits since HEAD (git)"
+    )
     s.add_argument(
         "--resave",
         action="store_true",
-        help="let NodeCanvas re-serialize graph assets (drops recoverable Missing wrappers; changes files)",
+        help="re-serialize graph assets when validation preserves bindings (changes files)",
     )
     s.add_argument(
         "--timeout", type=float, default=300, help="seconds to wait for compilation and the check (default 300)"

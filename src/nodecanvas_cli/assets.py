@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import difflib
 import fnmatch
+import json
 import re
 import sys
 import uuid
@@ -12,18 +13,38 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from . import fsjson
-from .container import ObjectRef, UnityFile
-from .model import BT, DT, FSM, Graph, walk
+from .build import Builder
+from .container import ContainerError, ObjectRef, UnityFile, value_of
+from .errors import NodeCanvasCliError
+from .layout import Layouter
+from .lint import ERROR, Issue, introduced_issues, lint_graph
+from .model import BT, DT, FSM, Graph, subtree, walk
+from .ops import Editor, OpError, apply_ops
+from .owners import find_external_var
 from .schema import simple_name, variable_value_type
-from .typedwalk import is_write_field, node_ref_slots, prune_refs, variable_ref_slots
-from .views import render_graph
+from .serialized import (
+    NODE_UID,
+    SUBGRAPH_NODES,
+    SUBGRAPH_VARIABLE_ID,
+    SUPPORTED_MAJOR,
+    TARGET_NODE_UID,
+    TARGET_VARIABLE_ID,
+    VALUE,
+    VARIABLE_ID,
+    VARIABLE_MAP,
+    remap_connections,
+    set_position,
+)
+from .storage import Change
+from .typedwalk import Usage, fragment_ref_usage, node_ref_slots, used_variables
+from .views import change_view
 from .yamlscalar import encode
 
 GRAPH_TYPES = {"bt": BT, "fsm": FSM, "dt": DT}
 DERIVED = {
-    "bt": {"repeat": True, "$type": BT + "+DerivedSerializationData"},
+    "bt": {"repeat": True, fsjson.TYPE: BT + "+DerivedSerializationData"},
     "fsm": None,
-    "dt": {"actorParameters": [], "$type": DT + "+DerivedSerializationData"},
+    "dt": {"actorParameters": [], fsjson.TYPE: DT + "+DerivedSerializationData"},
 }
 META = (
     "fileFormatVersion: 2\nguid: {guid}\nNativeFormatImporter:\n  externalObjects: {{}}\n"
@@ -31,28 +52,62 @@ META = (
 )
 
 
-class AssetError(Exception):
+class AssetError(NodeCanvasCliError):
     pass
 
 
 # ---------------------------------------------------------------------- new asset
 
 
-def _template_lines(ws, kind: str) -> Tuple[List[str], str]:
-    """Header/footer of an existing asset of the same kind (exact Unity layout), or a built-in one."""
-    for s in ws.slots:
-        if s.bound or not s.path.endswith(".asset"):
+def _framework_version(ws) -> Optional[str]:
+    """Use the serializer installed in the project, even if its assets predate an upgrade."""
+    source = ws.schema.find("NodeCanvas.Framework.Internal.GraphSource")
+    if source is None:
+        return None
+    for field in source.fields:
+        if field.name == "FRAMEWORK_VERSION" and "const" in field.modifiers:
+            match = re.fullmatch(r"(\d+)(?:\.\d+)?[fFdD]?", (field.init or "").strip())
+            if match:
+                version = match[0].rstrip("dDfF")
+                if int(match[1]) != SUPPORTED_MAJOR:
+                    raise AssetError(
+                        f"NodeCanvas serialization version {version} is not supported ({SUPPORTED_MAJOR}.x only)"
+                    )
+                return version
+    return None
+
+
+def _asset_identity(ws, kind: str) -> Tuple[str, str, str]:
+    """Copy just the script identity and serialization version, never other assets or user data."""
+    identifier = f"NodeCanvas::{GRAPH_TYPES[kind]}"
+    version = _framework_version(ws)
+    for slot in ws.slots:
+        if slot.bound or not slot.path.endswith(".asset"):
+            continue
+        g = ws.try_load(slot)
+        if g is None or g.kind != kind:
+            continue
+        lines = ws.file(slot.path).lines
+        script = value_of(lines, slot.doc_start, slot.doc_end, "m_Script")
+        if not script:
             continue
         try:
-            g = ws.load(s)
-        except Exception:
+            ref = ObjectRef.parse(script)
+        except ContainerError:
             continue
-        if g.kind == kind:
-            return list(ws.file(s.path).lines), s.path
+        if ref.guid and ref.file_id:
+            editor_id = value_of(lines, slot.doc_start, slot.doc_end, "m_EditorClassIdentifier")
+            return ref.dump(), identifier if editor_id is None else editor_id, version or str(g.loaded.version or 3.33)
     decl = ws.schema.find(GRAPH_TYPES[kind])
     script_guid = ws.project.path_to_guid(decl.file) if decl is not None else None
     if not script_guid:
         raise AssetError(f"cannot find the {GRAPH_TYPES[kind]} script in the project to reference from a new asset")
+    return ObjectRef(11500000, script_guid, 3).dump(), identifier, version or "3.33"
+
+
+def make_asset(ws, rel: str, kind: str, data: dict, refs: List[ObjectRef]) -> UnityFile:
+    """Build a standalone Unity asset with a canonical main file ID."""
+    script, identifier, version = _asset_identity(ws, kind)
     lines = [
         "%YAML 1.1",
         "%TAG !u! tag:unity3d.com,2011:",
@@ -65,13 +120,14 @@ def _template_lines(ws, kind: str) -> Tuple[List[str], str]:
         "  m_GameObject: {fileID: 0}",
         "  m_Enabled: 1",
         "  m_EditorHideFlags: 0",
-        f"  m_Script: {{fileID: 11500000, guid: {script_guid}, type: 3}}",
-        "  m_Name: X",
-        f"  m_EditorClassIdentifier: NodeCanvas::{GRAPH_TYPES[kind]}",
-        "  _serializedGraph: '{}'",
-        "  _objectReferences: []",
+        f"  m_Script: {script}",
+        *encode("m_Name", 2, Path(rel).stem),
+        f"  m_EditorClassIdentifier: {identifier}",
+        *encode("_serializedGraph", 2, fsjson.dumps(data)),
+        "  _objectReferences:" if refs else "  _objectReferences: []",
+        *("  - " + ref.dump() for ref in refs),
         "  _graphSource:",
-        "    _version: 3.33",
+        f"    _version: {version}",
         "    _category: ",
         "    _comments: ",
         "    _translation: {x: 0, y: 0}",
@@ -80,44 +136,7 @@ def _template_lines(ws, kind: str) -> Tuple[List[str], str]:
         "  _externalSerializationFile: {fileID: 0}",
         "",
     ]
-    return lines, ""
-
-
-def make_asset(ws, rel: str, kind: str, data: dict, refs: List[ObjectRef]) -> UnityFile:
-    """Build (in memory) a new graph asset file at project-relative ``rel``."""
-    lines, _ = _template_lines(ws, kind)
-    out = []
-    i = 0
-    name = Path(rel).stem
-    while i < len(lines):
-        line = lines[i]
-        st = line.lstrip(" ")
-        if st.startswith("m_Name:"):
-            out.append("  m_Name: " + name)
-        elif st.startswith("_serializedGraph:"):
-            out += encode("_serializedGraph", 2, fsjson.dumps(data))
-            i += 1
-            while i < len(lines) and not lines[i].lstrip(" ").startswith("_objectReferences:"):
-                i += 1
-            continue
-        elif st.startswith("_objectReferences:"):
-            out.append("  _objectReferences:" if refs else "  _objectReferences: []")
-            out += ["  - " + r.dump() for r in refs]
-            i += 1
-            while i < len(lines) and lines[i].startswith("  - "):
-                i += 1
-            continue
-        elif st.startswith("_translation:"):
-            out.append("    _translation: {x: 0, y: 0}")
-        elif st.startswith("_zoomFactor:"):
-            out.append("    _zoomFactor: 1")
-        elif st.startswith(("_category:", "_comments:")):
-            out.append("    " + st.split(":")[0] + ": ")
-        else:
-            out.append(line)
-        i += 1
-    data_bytes = "\n".join(out).encode("utf-8")
-    return UnityFile(ws.project.abs(rel), rel, data_bytes)
+    return UnityFile(ws.project.abs(rel), rel, "\n".join(lines).encode("utf-8"))
 
 
 def empty_graph(kind: str) -> dict:
@@ -140,36 +159,24 @@ def _check_new_path(ws, rel: str, allow_outside: bool = False) -> None:
         if not allow_outside:
             raise AssetError("the new graph must be inside Assets/ or Packages/ (or pass --allow-outside)")
         print(f"note: {rel} is outside Assets/ and Packages/; Unity will not import it", file=sys.stderr)
-    if ws.project.abs(rel).exists():
-        raise AssetError(f"{rel} already exists")
-
-
-def _rel(ws, path: str) -> str:
-    """Relative paths are taken from the current directory inside the project, from its root otherwise
-    (``--project``, the MCP server)."""
-    p = Path(path)
-    if not p.is_absolute():
-        cwd = Path.cwd().resolve()
-        root = Path(ws.project.root).resolve()
-        p = (cwd if cwd == root or root in cwd.parents else root) / p
-    return ws.project.rel(p)
+    for path in (rel, rel + ".meta"):
+        dest = ws.project.abs(path)
+        if dest.exists() or dest.is_symlink():
+            raise AssetError(f"{path} already exists")
 
 
 # ---------------------------------------------------------------------- copying subtrees
 
 
+def _check_transfer(g: Graph) -> None:
+    g.require_valid_links()
+    for problem in g.variable_issues():
+        raise AssetError(f"{g.name}: cannot transfer variables: {problem}")
+
+
 def subtree_nodes(g: Graph, root: dict) -> List[dict]:
-    order, seen = [], set()
-
-    def visit(n):
-        if id(n) in seen:
-            return
-        seen.add(id(n))
-        order.append(n)
-        for k in g.children(n):
-            visit(k)
-
-    visit(root)
+    _check_transfer(g)
+    order = subtree(g, root)
     inside = {id(n) for n in order}
     for n in order[1:]:
         outside = [p for p in g.parents(n) if id(p) not in inside]
@@ -181,98 +188,79 @@ def subtree_nodes(g: Graph, root: dict) -> List[dict]:
     return order
 
 
-def used_variables(g: Graph, nodes: List[dict]) -> Dict[str, str]:
-    """``variable id -> "r" | "w" | "rw"`` for variables referenced by ``nodes``."""
-    out: Dict[str, str] = {}
-    for n in nodes:
-        for path, d in walk(n):
-            vid = d.get("_targetVariableID")
-            if not vid or g.var_by_id(vid) is None:
-                continue
-            key = path[-1] if path else ""
-            owner_type = _owner_type(n, path)
-            write = is_write_field(key, owner_type)
-            if isinstance(key, int) and len(path) >= 2 and path[-2] == "_variablesMap":
-                write = bool(d.get("_canRead"))
-            mode = out.get(vid, "")
-            out[vid] = "".join(sorted(set(mode + ("w" if write else "r"))))
-    return out
-
-
-def _owner_type(node: dict, path: Tuple) -> str:
-    cur, t = node, node.get("$type", "")
-    for p in path[:-1]:
-        cur = cur[p]
-        if isinstance(cur, dict) and "$type" in cur:
-            t = cur["$type"]
-    return t
-
-
 def object_ref_slots(ws, g: Graph, node: dict) -> List[Tuple[Any, Any]]:
     """``(container, key)`` of every int in ``node`` that indexes the graph's ``_objectReferences``."""
     return node_ref_slots(ws, node)
 
 
+def _copy_references(src: Graph, dst: Graph, usage: Usage) -> None:
+    # An integer with no known C# type must never be rewritten as if it were a reference.
+    # It also cannot be silently copied when that would change the object it might denote.
+    for index in range(len(src.refs)) if usage.unsafe else sorted(usage.maybe):
+        ref = src.ref(index)
+        if ref is None or (ref.is_null and index == 0):
+            continue
+        if ref != dst.ref(index) or (not ref.is_null and not ref.guid and src.loaded.slot.path != dst.loaded.slot.path):
+            raise AssetError(
+                f"{src.name}: cannot safely transfer possible object reference {index} without its field type"
+            )
+    for holder, key in usage.slots:
+        index = int(holder[key])
+        ref = src.ref(index)
+        if ref is None and index != 0:
+            raise AssetError(f"{src.name}: missing object reference at index {index}")
+        if ref is None or ref.is_null:
+            holder[key] = 0 if not dst.refs else dst.ref_index(ObjectRef(0))
+        elif not ref.guid and src.loaded.slot.path != dst.loaded.slot.path:
+            raise AssetError(f"{src.name}: cannot transfer a file-local object (fileID {ref.file_id}) to another file")
+        else:
+            holder[key] = dst.ref_index(ref)
+
+
 def copy_variable(ws, src: Graph, dst: Graph, var: dict) -> dict:
-    """A deep copy of a blackboard variable for ``dst``; an object value keeps pointing at the same object."""
+    """A deep copy of a blackboard variable for dst, preserving any Unity references."""
     nv = copy.deepcopy(var)
     if src is not dst:
-        for holder, key in variable_ref_slots(ws, nv):
-            ref = src.ref(holder[key])
-            holder[key] = dst.ref_index(ref) if ref is not None and not ref.is_null else 0
+        _copy_references(src, dst, fragment_ref_usage(ws, nv, variable=True))
     return nv
 
 
 def clone(
     ws, src: Graph, dst: Graph, nodes: List[dict], var_map: Dict[str, dict], keep_uid: bool = True
 ) -> Tuple[List[dict], List[dict]]:
-    """Deep-copy ``nodes`` (with their internal connections) for ``dst``: variable ids and object refs remapped.
+    """Copy nodes and internal edges into a self-contained, zero-based fragment."""
+    index = {src.nid(n): str(i) for i, n in enumerate(nodes)}
+    copies = copy.deepcopy(nodes)
+    conns = copy.deepcopy(src.internal_connections(nodes))
+    remap_connections(conns, index)
 
-    Returned connections use indices into the returned node list.
-    """
-    index = {id(n): i for i, n in enumerate(nodes)}
-    copies = [copy.deepcopy(n) for n in nodes]
-    for c in copies:
-        c.pop("$id", None)
-        if not keep_uid:
-            c.pop("_UID", None)
-        for _, d in walk(c):
-            vid = d.get("_targetVariableID")
+    # Dialogue jumps use persistent UIDs, independently of the connection table.
+    existing = {n[NODE_UID] for n in dst.nodes if n.get(NODE_UID)}
+    uids: Dict[str, str] = {}
+    for node in copies:
+        uid = node.get(NODE_UID)
+        if uid:
+            if uid in uids:
+                raise AssetError(f"{src.name}: duplicate node UID {uid}")
+            uids[uid] = uid if keep_uid and uid not in existing else str(uuid.uuid4())
+            node[NODE_UID] = uids[uid]
+    for owner in copies + conns:
+        owner.pop(fsjson.OBJECT_ID, None)
+        for _, d in walk(owner):
+            target = d.get(TARGET_NODE_UID)
+            if target:
+                if target in uids:
+                    d[TARGET_NODE_UID] = uids[target]
+                elif target not in existing:
+                    raise AssetError(f"{src.name}: jump target {target} is outside the copied subtree")
+            vid = d.get(TARGET_VARIABLE_ID)
             if vid and vid in var_map:
-                d["_targetVariableID"] = var_map[vid]["_id"]
+                d[TARGET_VARIABLE_ID] = var_map[vid][VARIABLE_ID]
                 if "_name" in d:
                     d["_name"] = var_map[vid]["_name"]
         if src is not dst:
-            for holder, key in object_ref_slots(ws, src, c):
-                ref = src.ref(holder[key])
-                holder[key] = dst.ref_index(ref) if ref is not None and not ref.is_null else 0
-    conns = []
-    for n in nodes:
-        for c in src.out.get(src.nid(n), []):
-            t = src.by_id[c["_targetNode"]["$ref"]]
-            if id(t) in index:
-                cc = copy.deepcopy(c)
-                cc.pop("$id", None)
-                cc["_sourceNode"] = {"$ref": str(index[id(n)])}
-                cc["_targetNode"] = {"$ref": str(index[id(t)])}
-                conns.append(cc)
+            _copy_references(src, dst, fragment_ref_usage(ws, owner))
     return copies, conns
-
-
-def graft(ed, copies: List[dict], conns: List[dict], parent: Optional[dict], index: Optional[int]) -> dict:
-    """Append cloned nodes to the editor's graph and hang their root under ``parent``."""
-    g = ed.g
-    base = len(g.nodes)
-    g.nodes.extend(copies)
-    for c in conns:
-        c["_sourceNode"]["$ref"] = str(base + int(c["_sourceNode"]["$ref"]))
-        c["_targetNode"]["$ref"] = str(base + int(c["_targetNode"]["$ref"]))
-        g.connections.append(c)
-    g.reindex()
-    root = copies[0]
-    if parent is not None:
-        ed._link(parent, root, index)
-    return root
 
 
 # ---------------------------------------------------------------------- commands
@@ -281,7 +269,7 @@ def graft(ed, copies: List[dict], conns: List[dict], parent: Optional[dict], ind
 def _print_views(ws, before: Dict[str, List[str]], graphs: List[Graph]) -> None:
     for g in graphs:
         addr = g.loaded.slot.address
-        after = [re.sub(r"#\d+", "#", line) for line in render_graph(g, ws.renderer(g), with_header=True)[1:]]
+        after = change_view(ws, g)
         print(f"== {addr}")
         if addr in before:
             diff = list(difflib.unified_diff(before[addr], after, "before", "after", n=1, lineterm=""))
@@ -290,20 +278,18 @@ def _print_views(ws, before: Dict[str, List[str]], graphs: List[Graph]) -> None:
             print("\n".join(after))
 
 
-def _view(ws, g: Graph) -> List[str]:
-    return [re.sub(r"#\d+", "#", line) for line in render_graph(g, ws.renderer(g), with_header=True)[1:]]
-
-
 def _new_graph(ws, rel: str, kind: str) -> Tuple[UnityFile, Graph]:
     f = make_asset(ws, rel, kind, empty_graph(kind), [])
     slot = f.slots()[0]
     return f, Graph(f.load(slot))
 
 
-def _finish(ws, a, created: List[Tuple[UnityFile, Graph, str]], changed: List[Graph]) -> int:
-    from .lint import ERROR, lint_graph
+def _finish(
+    ws, a, created: List[Tuple[UnityFile, Graph, str]], changed: List[Graph], baseline: Optional[List[Issue]] = None
+) -> int:
 
-    errors = [i for g in [c[1] for c in created] + changed for i in lint_graph(ws, g) if i.severity == ERROR]
+    after = (i for g in [c[1] for c in created] + changed for i in lint_graph(ws, g))
+    errors = [i for i in introduced_issues(baseline or [], after) if i.severity == ERROR]
     for i in errors:
         print("lint: " + i.line())
     if errors and not getattr(a, "force", False):
@@ -312,42 +298,35 @@ def _finish(ws, a, created: List[Tuple[UnityFile, Graph, str]], changed: List[Gr
     if a.dry_run:
         print("dry run: nothing written")
         return 0
+    meta = [Change(Path(str(f.abspath) + ".meta"), META.format(guid=guid).encode()) for f, _, guid in created]
+    ws.save_many([g for _, g, _ in created] + changed, meta, new_paths=[f.relpath for f, _, _ in created])
     for f, g, guid in created:
-        prune_refs(ws, g)
-        f.store(g.loaded)
-        f.abspath.parent.mkdir(parents=True, exist_ok=True)
-        f.dirty = True
-        f.save()
-        Path(str(f.abspath) + ".meta").write_text(META.format(guid=guid), encoding="utf-8")
         where = f.relpath if f.relpath.startswith(("Assets/", "Packages/")) else str(f.abspath)
         print(f"created {where} (guid {guid})")
     for g in changed:
-        ws.save(g)
         print(f"saved {g.loaded.slot.address}")
-    ws.project._containers = None
-    ws._slots = None
     return 0
 
 
 def cmd_new(ws, a) -> int:
-    from .build import Builder
-
-    rel = _rel(ws, a.path)
+    rel = ws.project.require_relative(ws.project.resolve_path(a.path))
     _check_new_path(ws, rel, a.allow_outside)
     f, g = _new_graph(ws, rel, a.kind)
     b = Builder(ws, g)
     for spec in a.var or []:
-        m = re.match(r"^\s*([^:=]+?)\s*:\s*([^=:]+?)\s*(?:=\s*([^:]*?))?\s*(:\s*pub(?:lic)?)?\s*$", spec)
+        m = re.match(r"^\s*([^:=]+?)\s*:\s*([^=:]+?)\s*(?:=\s*(.*?))?\s*(:\s*pub(?:lic)?)?\s*$", spec)
         if not m:
             raise AssetError(f"--var {spec!r}: use Name:type[=value][:pub]")
+        if m.group(1) in g.variables:
+            raise AssetError(f"duplicate variable {m.group(1)!r}")
         value = None
         if m.group(3):
-            import json as _json
-
             try:
-                value = _json.loads(m.group(3))
-            except ValueError:
-                value = m.group(3)
+                value = fsjson.load_input(m.group(3))
+            except json.JSONDecodeError:
+                value = m.group(3)  # Plain text such as a URL is also a valid string value.
+            except (ValueError, RecursionError) as error:
+                raise AssetError(f"--var {spec!r}: {error}") from error
         g.blackboard["_variables"][m.group(1)] = b.new_variable(m.group(1), m.group(2), value, bool(m.group(4)))
     if a.source:
         if ":" not in a.source:
@@ -364,28 +343,27 @@ def cmd_new(ws, a) -> int:
 
 
 def cmd_extract(ws, a) -> int:
-    from .layout import Layouter
-    from .ops import apply_ops, set_position
-
     g = ws.graph(a.graph, "bt")
     root = g.node(a.node)
-    rel = _rel(ws, a.path)
+    rel = ws.project.require_relative(ws.project.resolve_path(a.path))
     _check_new_path(ws, rel, a.allow_outside)
     nodes = subtree_nodes(g, root)
-    usage = used_variables(g, nodes)
-    before = {g.loaded.slot.address: _view(ws, g)}
+    usage = used_variables(g, nodes + g.internal_connections(nodes))
+    baseline = lint_graph(ws, g)
+    before = {g.loaded.slot.address: change_view(ws, g)}
 
     f, sub = _new_graph(ws, rel, "bt")
     sub.data["derivedData"] = copy.deepcopy(g.data.get("derivedData")) or sub.data["derivedData"]
+    _copy_references(g, sub, fragment_ref_usage(ws, sub.data["derivedData"]))
     var_map: Dict[str, dict] = {}
     for name, v in g.variables.items():
-        if v.get("_id") in usage:
+        if v.get(VARIABLE_ID) in usage:
             nv = copy_variable(ws, g, sub, v)
             nv.pop("_isPublic", None)
             nv["_isPublic"] = True
-            nv["$type"] = nv.pop("$type")
+            nv[fsjson.TYPE] = nv.pop(fsjson.TYPE)
             sub.blackboard["_variables"][name] = nv
-            var_map[v["_id"]] = nv
+            var_map[v[VARIABLE_ID]] = nv
     copies, conns = clone(ws, g, sub, nodes, var_map)
     sub.data["nodes"] = copies
     sub.data["connections"] = conns
@@ -400,55 +378,73 @@ def cmd_extract(ws, a) -> int:
     ws.register_new(f, sub, guid)
     ref_index = g.ref_index(ObjectRef(11400000, guid, 2))
     mapping = []
-    order = [v.get("_id") for v in g.variables.values()]
+    order = [v.get(VARIABLE_ID) for v in g.variables.values()]
     for vid, mode in sorted(usage.items(), key=lambda kv: order.index(kv[0]) if kv[0] in order else len(order)):
         v = g.var_by_id(vid)
-        entry = {"_targetSubGraphVariableID": vid}
+        entry: dict = {SUBGRAPH_VARIABLE_ID: vid}
         if "w" in mode:
             entry["_canRead"] = True
         if "r" in mode or "w" not in mode:
             entry["_canWrite"] = True
         entry["_type"] = variable_value_type(v)
         entry["_name"] = v["_name"]
-        entry["_targetVariableID"] = vid
+        entry[TARGET_VARIABLE_ID] = vid
         mapping.append(entry)
-    spec = {"$type": "SubTree", "_subTree": {"raw": {"_value": ref_index}}, "_variablesMap": {"raw": mapping}}
+    spec = {
+        fsjson.TYPE: "SubTree",
+        SUBGRAPH_NODES["SubTree"]: {"raw": {VALUE: ref_index}},
+        VARIABLE_MAP: {"raw": mapping},
+    }
     if a.name:
         spec["_name"] = a.name
     ops = [{"op": "remove", "node": g.nid(k), "recursive": True} for k in g.children(root)]
     ops.append({"op": "replace", "node": g.nid(root), "with": spec})
     apply_ops(ws, g, ops)
     _print_views(ws, before, [sub, g])
-    return _finish(ws, a, [(f, sub, guid)], [g])
+    return _finish(ws, a, [(f, sub, guid)], [g], baseline)
 
 
 def cmd_inline(ws, a) -> int:
-    from .ops import Editor, OpError
-
     g = ws.graph(a.graph, "bt")
     node = g.node(a.node)
-    if simple_name(node.get("$type", "")) != "SubTree":
+    if simple_name(fsjson.type_name(node)) != "SubTree":
         raise AssetError(f"#{g.nid(node)} is not a SubTree")
-    ref = g.ref((node.get("_subTree") or {}).get("_value"))
+    ref = g.subgraph_ref(node)
     sub = ws.ref_graph(ref) if ref is not None else None
     if sub is None or not sub.nodes:
         raise AssetError("the SubTree has no (or an empty) graph assigned")
-    before = {g.loaded.slot.address: _view(ws, g)}
+    if sub.kind != "bt" or sub.loaded.slot == g.loaded.slot:
+        raise AssetError("inline requires a different Behaviour Tree")
+    _check_transfer(g)
+    nodes = subtree_nodes(sub, sub.prime)
+    baseline = lint_graph(ws, g)
+    before = {g.loaded.slot.address: change_view(ws, g)}
     var_map: Dict[str, dict] = {}
     literal = []
-    for m in node.get("_variablesMap") or []:
-        sid = m.get("_targetSubGraphVariableID")
-        if m.get("_targetVariableID") and g.var_by_id(m["_targetVariableID"]) is not None:
-            var_map[sid] = g.var_by_id(m["_targetVariableID"])
-        elif "_value" in m:
-            literal.append(next((v.get("_name") for v in sub.variables.values() if v.get("_id") == sid), sid))
+    for m in node.get(VARIABLE_MAP) or []:
+        sid = m.get(SUBGRAPH_VARIABLE_ID)
+        variable = sub.var_by_id(sid)
+        if variable is None or sid in var_map:
+            raise AssetError(f"{sub.name}: invalid or duplicate mapping for variable ID {sid!r}")
+        vid = m.get(TARGET_VARIABLE_ID)
+        parent = g.var_by_id(vid)
+        if parent is None and m.get("_name"):
+            external = find_external_var(ws, g, m["_name"])
+            if external and external.get(VARIABLE_ID) and (not vid or external[VARIABLE_ID] == vid):
+                parent = external
+        if parent is not None:
+            var_map[sid] = parent
+        elif VALUE in m or not vid:
+            literal.append(variable["_name"])
+        else:
+            raise AssetError(f"{g.name}: unresolved parent mapping for ${variable['_name']} ({vid})")
     if literal:
         raise AssetError(
             f"mapped to constants: {', '.join(literal)}; give them parent variables first (map op), then inline"
         )
     created_vars = []
     for name, v in sub.variables.items():
-        if v.get("_id") in var_map or "VariableSeperator" in v.get("$type", ""):
+        if v.get(VARIABLE_ID) in var_map or "VariableSeperator" in fsjson.type_name(v):
             continue
         new_name = name
         while g.var_by_name(new_name) is not None:
@@ -456,29 +452,18 @@ def cmd_inline(ws, a) -> int:
         nv = copy_variable(ws, sub, g, v)
         nv.pop("_isPublic", None)
         nv["_name"] = new_name
-        nv["_id"] = v["_id"] if g.var_by_id(v["_id"]) is None else str(uuid.uuid4())
+        nv[VARIABLE_ID] = v[VARIABLE_ID] if g.var_by_id(v[VARIABLE_ID]) is None else str(uuid.uuid4())
         g.blackboard["_variables"][new_name] = nv
-        var_map[v["_id"]] = nv
+        var_map[v[VARIABLE_ID]] = nv
         created_vars.append(new_name)
-    nodes = subtree_nodes(sub, sub.prime)
     copies, conns = clone(ws, sub, g, nodes, var_map)
     ed = Editor(ws, g)
-    parent = (g.parents(node) or [None])[0]
     old_pos = ed.lay.pos(node)
-    index = g.children(parent).index(node) if parent is not None else None
-    root = graft(ed, copies, conns, None, None)
+    root = ed.graft(copies, conns)
     sub_root_pos = ed.lay.pos(root) or (0.0, 0.0)
     if old_pos is not None:
         ed.lay.translate([root], old_pos[0] - sub_root_pos[0], old_pos[1] - sub_root_pos[1])
-    if parent is not None:
-        _, _, item = ed._unlink(parent, node)
-        ed._link(parent, root, index, item=item, has_item=item is not None)
-    ed._remove_node(node)
-    if parent is None:
-        ri = g.nodes.index(root)
-        g.nodes.insert(0, g.nodes.pop(ri))
-        ed._reorder_refs_after_move(ri)
-    ed.check_roots.append(root)
+    ed.replace_leaf(node, root)
     try:
         ed.validate_structure()
     except OpError as e:
@@ -489,7 +474,30 @@ def cmd_inline(ws, a) -> int:
     _print_views(ws, before, [g])
     if created_vars:
         print("created variables: " + ", ".join("$" + n for n in created_vars))
-    return _finish(ws, a, [], [g])
+    return _finish(ws, a, [], [g], baseline)
+
+
+def _copy_actors(ws, src: Graph, dst: Graph, nodes: List[dict]) -> None:
+    """Dialogue nodes address actors by name. Reuse existing bindings in the destination."""
+    names = {n.get("_actorName") for n in nodes}
+    known = {a.get("_keyName") for a in dst.actors}
+    ids = {a.get(VARIABLE_ID) for a in dst.actors}
+    for actor in src.actors:
+        name = actor.get("_keyName")
+        if not name or name not in names or name in known:
+            continue
+        if dst.data.get("derivedData") is None:
+            dst.data["derivedData"] = copy.deepcopy(DERIVED["dt"])
+        data = dst.data["derivedData"]
+        if data.get("actorParameters") is None:
+            data["actorParameters"] = []
+        entry = copy.deepcopy(actor)
+        _copy_references(src, dst, fragment_ref_usage(ws, entry))
+        if entry.get(VARIABLE_ID) and entry[VARIABLE_ID] in ids:
+            entry[VARIABLE_ID] = str(uuid.uuid4())
+        data["actorParameters"].append(entry)
+        ids.add(entry.get(VARIABLE_ID))
+        known.add(name)
 
 
 def copy_subtree(
@@ -505,18 +513,22 @@ def copy_subtree(
     """Copy ``src``'s subtree at ``node_ref`` under ``parent_ref`` in ``dst`` (``root``: as the root of an
     empty graph). ``public_vars`` says which created variables are public: all, none, or by name.
     Returns ``(editor, created variable names)``."""
-    from .ops import Editor, OpError
 
+    if src.kind != dst.kind:
+        raise AssetError(f"cannot copy a {src.kind} subtree to a {dst.kind} graph")
+    _check_transfer(dst)
     root = src.node(node_ref)
     nodes = subtree_nodes(src, root)
-    usage = used_variables(src, nodes)
+    usage = used_variables(src, nodes + src.internal_connections(nodes))
     var_map: Dict[str, dict] = {}
     missing = []
     for vid in usage:
         v = src.var_by_id(vid)
+        if v is None or not v.get("_name"):
+            raise AssetError(f"{src.name}: missing variable name for {vid}")
         same = dst.var_by_id(vid) if dst is src else None
         match = same or dst.var_by_name(v["_name"])
-        if match is not None and match.get("$type") == v.get("$type"):
+        if match is not None and match.get(fsjson.TYPE) == v.get(fsjson.TYPE):
             var_map[vid] = match
         elif match is not None:
             raise AssetError(f"${v['_name']} exists in {dst.name} with another type")
@@ -536,16 +548,18 @@ def copy_subtree(
         nv.pop("_isPublic", None)
         if public_vars(v["_name"]) if callable(public_vars) else public_vars:
             nv["_isPublic"] = True
-        nv["$type"] = nv.pop("$type")
-        if dst.var_by_id(nv["_id"]) is not None:
-            nv["_id"] = str(uuid.uuid4())
+        nv[fsjson.TYPE] = nv.pop(fsjson.TYPE)
+        if dst.var_by_id(nv[VARIABLE_ID]) is not None:
+            nv[VARIABLE_ID] = str(uuid.uuid4())
         dst.blackboard["_variables"][nv["_name"]] = nv
-        var_map[v["_id"]] = nv
+        var_map[v[VARIABLE_ID]] = nv
     copies, conns = clone(ws, src, dst, nodes, var_map, keep_uid=False)
+    if src.kind == "dt" and src is not dst:
+        _copy_actors(ws, src, dst, nodes)
     ed = Editor(ws, dst)
     was_empty = not dst.nodes
     parent = None if as_root else (dst.node(parent_ref) if dst is not src else ed.node(parent_ref))
-    newroot = graft(ed, copies, conns, parent, index)
+    newroot = ed.graft(copies, conns, parent, index)
     if parent is None:
         if was_empty:
             p = ed.lay.pos(newroot) or (0.0, 0.0)
@@ -578,7 +592,8 @@ def _warn_unmatched(flag: str, patterns: Optional[List[str]], created: List[str]
 def cmd_copy(ws, a) -> int:
     src = ws.graph(a.src)
     dst = src if a.dst in (a.src, ".") else ws.graph(a.dst)
-    before = {dst.loaded.slot.address: _view(ws, dst)}
+    baseline = lint_graph(ws, dst)
+    before = {dst.loaded.slot.address: change_view(ws, dst)}
     ed, created = copy_subtree(ws, src, a.node, dst, a.parent, a.index, a.create_vars, var_matcher(a.public_vars))
     _warn_unmatched("--public-vars", a.public_vars, created)
     _print_views(ws, before, [dst])
@@ -587,18 +602,7 @@ def cmd_copy(ws, a) -> int:
         print(summary)
     if created:
         print("created variables: " + ", ".join("$" + n for n in created))
-    return _finish(ws, a, [], [dst])
-
-
-def _guard(fn):
-    def run(ws, a):
-        try:
-            return fn(ws, a)
-        except AssetError as e:
-            print(f"error: {e}", file=sys.stderr)
-            return 1
-
-    return run
+    return _finish(ws, a, [], [dst], baseline)
 
 
 def register(sub) -> None:
@@ -625,7 +629,7 @@ def register(sub) -> None:
     s.add_argument(
         "--allow-outside", action="store_true", help="allow a path outside Assets/ and Packages/ (for experiments)"
     )
-    s.set_defaults(func=_guard(cmd_new))
+    s.set_defaults(func=cmd_new)
 
     s = sub.add_parser("extract", help="move a BT subtree into a new SubTree asset and reference it in place")
     s.add_argument("graph")
@@ -637,14 +641,14 @@ def register(sub) -> None:
     s.add_argument(
         "--allow-outside", action="store_true", help="allow a path outside Assets/ and Packages/ (for experiments)"
     )
-    s.set_defaults(func=_guard(cmd_extract))
+    s.set_defaults(func=cmd_extract)
 
     s = sub.add_parser("inline", help="replace a SubTree node with a copy of its graph's nodes")
     s.add_argument("graph")
     s.add_argument("node", help="the SubTree node")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--force", action="store_true")
-    s.set_defaults(func=_guard(cmd_inline))
+    s.set_defaults(func=cmd_inline)
 
     s = sub.add_parser("copy", help="copy a subtree into another (or the same) graph")
     s.add_argument("src")
@@ -663,4 +667,4 @@ def register(sub) -> None:
     )
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--force", action="store_true")
-    s.set_defaults(func=_guard(cmd_copy))
+    s.set_defaults(func=cmd_copy)

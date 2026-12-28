@@ -19,8 +19,13 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from . import fsjson
+from .build import Builder
+from .errors import NodeCanvasCliError
+from .lint import ERROR, INFO, WARNING, Issue
 from .model import Graph
 from .schema import simple_name
+from .serialized import NODE_UID, jump_target
+from .storage import Change
 
 FIXED = ["graph", "key", "node", "actor", "kind", "index", "text", "meta"]
 TAIL = ["original", "rev"]
@@ -39,7 +44,7 @@ STATEMENT_ORDER = ("_text", "_audio", "_meta", "_localizations")
 INSTIGATOR = "SELF"
 
 
-class DialogueError(Exception):
+class DialogueError(NodeCanvasCliError):
     pass
 
 
@@ -71,7 +76,7 @@ def resolve_locale(ws, token: str) -> Tuple[str, int]:
 def statements(g: Graph):
     """Yield ``(node, kind, index, statement dict)`` in node order; index is 1-based for choices."""
     for n in g.nodes:
-        t = simple_name(n.get("$type", ""))
+        t = simple_name(fsjson.type_name(n))
         if t == "StatementNode" and isinstance(n.get("statement"), dict):
             yield n, "say", "", n["statement"]
         elif t == "MultipleChoiceNode":
@@ -80,18 +85,35 @@ def statements(g: Graph):
                     yield n, "choice", str(i + 1), ch["statement"]
 
 
-def translations(st: dict) -> Dict[int, str]:
-    loc = st.get("_localizations")
-    out: Dict[int, str] = {}
-    if isinstance(loc, list):
-        for e in loc:
-            if isinstance(e, dict) and isinstance(e.get("Key"), int):
-                out[e["Key"]] = (e.get("Value") or {}).get("text") or ""
-    elif isinstance(loc, dict):  # string-keyed form, if enums were ever serialized as names
-        for k, v in loc.items():
-            if isinstance(v, dict):
-                out[k] = v.get("text") or ""
+Locale = Tuple[str, int]
+
+
+def locale_columns(ws, columns: List[str]) -> Dict[str, Locale]:
+    out = {}
+    seen = set()
+    for column in columns:
+        locale = resolve_locale(ws, column)
+        if locale[1] in seen:
+            raise DialogueError(f"duplicate translation column for {locale[0]}")
+        seen.add(locale[1])
+        out[column] = locale
     return out
+
+
+def translations(st: dict) -> Dict[str, str]:
+    loc = st.get("_localizations")
+    if isinstance(loc, list):
+        pairs = [(e["Key"], e.get("Value")) for e in loc if isinstance(e, dict) and "Key" in e]
+    elif isinstance(loc, dict):
+        pairs = list(loc.items())
+    else:
+        return {}
+    return {str(k): v.get("text") or "" for k, v in pairs if isinstance(v, dict)}
+
+
+def translation(texts: Dict[str, str], locale: Locale) -> str:
+    name, number = locale
+    return texts.get(str(number), texts.get(name, ""))
 
 
 def rev(st: dict) -> str:
@@ -103,32 +125,51 @@ def rev(st: dict) -> str:
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
 
 
-def set_statement(st: dict, text: str, meta: str, locs: Dict[int, Optional[str]]) -> bool:
-    """Write text/meta/translations, keeping FullSerializer's field order and omitting defaults."""
+def _update_translation(value: dict, text: str) -> None:
+    if text:
+        value["text"] = text
+    else:
+        value.pop("text", None)
+
+
+def set_statement(st: dict, text: str, meta: str, locs: Dict[Locale, str]) -> bool:
+    """Only update requested fields. A localization may also contain a clip or custom data."""
     before = fsjson.dumps(st)
-    st["_text"] = text
+    if text != st.get("_text", ""):
+        st["_text"] = text
     if meta:
         st["_meta"] = meta
     else:
         st.pop("_meta", None)
     if locs:
         current = st.get("_localizations")
-        if isinstance(current, dict):  # keep the representation the asset already uses
-            for k, v in locs.items():
-                if v:
-                    current.setdefault(k, {})["text"] = v
-                else:
-                    current.pop(k, None)
-        else:
-            entries = {e["Key"]: e for e in (current or []) if isinstance(e, dict) and isinstance(e.get("Key"), int)}
-            for k, v in locs.items():
-                if v:
-                    entries.setdefault(k, {"Key": k, "Value": {}})
-                    value = entries[k].setdefault("Value", {})
-                    value["text"] = v
-                else:
-                    entries.pop(k, None)
-            current = [entries[k] for k in sorted(entries)]
+        if current is None:
+            current = []
+        for (name, number), value in locs.items():
+            if isinstance(current, dict):
+                numeric = str(number) in current or (
+                    name not in current and current and all(k.isdigit() for k in current)
+                )
+                key = str(number) if numeric else name
+                item = current.setdefault(key, {})
+                if not isinstance(item, dict):
+                    raise DialogueError(f"invalid translation for {name}")
+                _update_translation(item, value)
+                if not item:
+                    del current[key]
+            elif isinstance(current, list):
+                entry = next((e for e in current if isinstance(e, dict) and e.get("Key") == number), None)
+                if entry is None:
+                    entry = {"Key": number}
+                    current.append(entry)
+                item = entry.setdefault("Value", {})
+                if not isinstance(item, dict):
+                    raise DialogueError(f"invalid translation for {name}")
+                _update_translation(item, value)
+                if not item and len(entry) == 2:
+                    current.remove(entry)
+            else:
+                raise DialogueError("invalid localizations in statement")
         if current:
             st["_localizations"] = current
         else:
@@ -141,7 +182,7 @@ def set_statement(st: dict, text: str, meta: str, locs: Dict[int, Optional[str]]
 
 
 def row_key(g: Graph, node: dict, index: str) -> str:
-    uid = node.get("_UID")
+    uid = node.get(NODE_UID)
     base = uid if uid else f"#{g.nid(node)}"
     return f"{base}:{index}" if index else base
 
@@ -153,39 +194,34 @@ def dt_graphs(ws, names: List[str]) -> List[Graph]:
     graphs = [ws.graph(q, "dt") for q in names] if names else [g for g in ws.all_graphs() if g.kind == "dt"]
     if not graphs:
         raise DialogueError("no Dialogue Trees in the project")
-    return graphs
+    return list({g.loaded.slot.address: g for g in graphs}.values())
 
 
-def assign_uids(ws, graphs: List[Graph]) -> int:
-    from .build import Builder
-
+def assign_uids(ws, graphs: List[Graph]) -> Tuple[int, List[Graph]]:
     count = 0
+    changed = []
     for g in graphs:
-        fresh = []
+        fresh: List[dict] = []
         for n, _, _, _ in statements(g):
-            if not n.get("_UID") and all(n is not f for f in fresh):
-                n["_UID"] = str(uuid.uuid4())
+            if not n.get(NODE_UID) and all(n is not f for f in fresh):
+                n[NODE_UID] = str(uuid.uuid4())
                 fresh.append(n)
         if fresh:
             Builder(ws, g).normalize(fresh)  # FullSerializer field order (_UID among the Node base fields)
-            ws.save(g)
+            changed.append(g)
             count += len(fresh)
-    return count
+    return count, changed
 
 
 def cmd_export(ws, a) -> int:
     graphs = dt_graphs(ws, a.graphs)
-    if a.assign_uids:
-        n = assign_uids(ws, graphs)
-        if n:
-            print(f"assigned {n} UIDs (graphs saved)", file=sys.stderr)
-            graphs = dt_graphs(ws, [g.loaded.slot.address for g in graphs])
-    locales = [resolve_locale(ws, t.strip()) for t in (a.locales or "").split(",") if t.strip()]
     cols = [t.strip() for t in (a.locales or "").split(",") if t.strip()]
+    locales = locale_columns(ws, cols)
+    count, changed = assign_uids(ws, graphs) if a.assign_uids else (0, [])
     rows, no_uid = [], set()
     for g in graphs:
         for node, kind, index, st in statements(g):
-            if not node.get("_UID"):
+            if not node.get(NODE_UID):
                 no_uid.add(g.name)
             tr = translations(st)
             row = {
@@ -198,8 +234,8 @@ def cmd_export(ws, a) -> int:
                 "text": st.get("_text", ""),
                 "meta": st.get("_meta", ""),
             }
-            for col, (_, val) in zip(cols, locales):
-                row[col] = tr.get(val, "")
+            for col, locale in locales.items():
+                row[col] = translation(tr, locale)
             row["original"] = st.get("_text", "")
             row["rev"] = rev(st)
             rows.append(row)
@@ -218,9 +254,18 @@ def cmd_export(ws, a) -> int:
         w.writeheader()
         w.writerows(rows)
         text = buf.getvalue()
+    outputs = []
     if a.output:
-        with open(Path(a.output), "w", encoding="utf-8-sig" if a.format == "csv" else "utf-8", newline="") as fh:
-            fh.write(text)
+        path = Path(a.output)
+        if path.suffix.lower() in (".asset", ".prefab", ".unity", ".meta"):
+            raise DialogueError(f"refusing to overwrite a Unity asset: {path}")
+        encoding = "utf-8-sig" if a.format == "csv" else "utf-8"
+        outputs.append(Change(path, text.encode(encoding), path.read_bytes() if path.exists() else None))
+    if changed or outputs:
+        ws.save_many(changed, outputs)
+    if count:
+        print(f"assigned {count} UIDs (graphs saved)", file=sys.stderr)
+    if a.output:
         print(f"exported {len(rows)} lines from {len(graphs)} dialogue trees to {a.output}", file=sys.stderr)
     else:
         sys.stdout.write(text)
@@ -231,22 +276,40 @@ def cmd_export(ws, a) -> int:
 
 
 def read_rows(path: Path) -> List[dict]:
-    raw = path.read_text(encoding="utf-8-sig")
-    if path.suffix.lower() == ".json" or raw.lstrip().startswith("["):
-        rows = json.loads(raw)
-        if not isinstance(rows, list):
-            raise DialogueError("the JSON file must hold a list of rows")
-        return [{k: ("" if v is None else str(v)) for k, v in r.items()} for r in rows]
-    return list(csv.DictReader(io.StringIO(raw, newline="")))
+    raw = path.read_bytes().decode("utf-8-sig")
+    try:
+        if path.suffix.lower() == ".json" or raw.lstrip().startswith("["):
+            rows = fsjson.load_input(raw)
+            if not isinstance(rows, list):
+                raise DialogueError("the JSON file must hold a list of rows")
+        else:
+            reader = csv.DictReader(io.StringIO(raw, newline=""), strict=True)
+            header = reader.fieldnames or []
+            if len(set(header)) != len(header):
+                raise DialogueError("duplicate CSV column")
+            rows = list(reader)
+    except (ValueError, RecursionError, csv.Error) as e:
+        raise DialogueError(f"{path}: invalid dialogue data: {e}") from e
+    for i, row in enumerate(rows, start=2):
+        if not isinstance(row, dict) or None in row or any(not isinstance(v, str) for v in row.values()):
+            raise DialogueError(f"line {i}: expected a complete row of text fields")
+        if not row.get("graph", "").strip() or not row.get("key", "").strip():
+            raise DialogueError(f"line {i}: graph and key are required")
+        if not ({"text", "meta"} & row.keys() or row.keys() - set(FIXED + TAIL)):
+            raise DialogueError(f"line {i}: expected text, meta or a translation")
+    return rows
 
 
-def find_statement(g: Graph, key: str) -> Optional[dict]:
-    base, _, index = key.partition(":")
-    for node, _, idx, st in statements(g):
-        nkey = node.get("_UID") if not base.startswith("#") else f"#{g.nid(node)}"
-        if nkey == base and idx == index:
-            return st
-    return None
+def statement_index(g: Graph) -> Dict[str, dict]:
+    """Index both stable UIDs and positional keys for exports made before UID assignment."""
+    out = {}
+    for node, _, index, st in statements(g):
+        fallback = f"#{g.nid(node)}" + (f":{index}" if index else "")
+        for key in {row_key(g, node, index), fallback}:
+            if key in out:
+                raise DialogueError(f"{g.name}: duplicate statement key {key}")
+            out[key] = st
+    return out
 
 
 def cmd_import(ws, a) -> int:
@@ -254,9 +317,11 @@ def cmd_import(ws, a) -> int:
     if not rows:
         print("nothing to import")
         return 0
-    loc_cols = [c for c in rows[0] if c not in FIXED + TAIL]
-    locales = {c: resolve_locale(ws, c) for c in loc_cols}
-    graphs: Dict[str, Graph] = {}
+    loc_cols = list(dict.fromkeys(c for row in rows for c in row if c not in FIXED + TAIL))
+    locales = locale_columns(ws, loc_cols)
+    graphs: Dict[str, Optional[Graph]] = {}
+    indexes: Dict[str, Dict[str, dict]] = {}
+    seen = set()
     changed_graphs: Dict[str, Graph] = {}
     changed, same, missing, conflicts = [], 0, [], []
     for i, row in enumerate(rows, start=2):
@@ -264,24 +329,31 @@ def cmd_import(ws, a) -> int:
         if gname not in graphs:
             try:
                 graphs[gname] = ws.graph(gname, "dt")
-            except Exception as e:  # noqa: BLE001 - reported per row
+            except (NodeCanvasCliError, OSError, UnicodeError) as e:
                 graphs[gname] = None
                 missing.append(f"line {i}: graph {gname!r}: {e}")
         g = graphs[gname]
         if g is None:
             continue
-        st = find_statement(g, key)
+        address = g.loaded.slot.address
+        if address not in indexes:
+            indexes[address] = statement_index(g)
+        st = indexes[address].get(key)
         if st is None:
             missing.append(f"line {i}: {g.name} {key} not found")
             continue
+        if id(st) in seen:
+            raise DialogueError(f"line {i}: duplicate row for {address} {key}")
+        seen.add(id(st))
         current = translations(st)
-        locs = {val: row.get(col, "") for col, (_, val) in locales.items()}
-        wanted_same = (
-            row.get("text", "") == st.get("_text", "")
-            and row.get("meta", "") == st.get("_meta", "")
-            and all(current.get(v, "") == t for v, t in locs.items())
-        )
-        if wanted_same:
+        locs = {
+            locale: row[col]
+            for col, locale in locales.items()
+            if col in row and row[col] != translation(current, locale)
+        }
+        text = row.get("text", st.get("_text", ""))
+        meta = row.get("meta", st.get("_meta", ""))
+        if text == st.get("_text", "") and meta == st.get("_meta", "") and not locs:
             same += 1
             continue
         if row.get("rev") and row["rev"] != rev(st):
@@ -290,7 +362,7 @@ def cmd_import(ws, a) -> int:
                 f"(was {row.get('original', '')!r}, now {st.get('_text', '')!r})"
             )
             continue
-        if set_statement(st, row.get("text", ""), row.get("meta", ""), locs):
+        if set_statement(st, text, meta, locs):
             changed.append(f"{g.name} {key}: {row.get('text', '')[:60]!r}")
             changed_graphs[g.loaded.slot.address] = g
     for line in changed:
@@ -303,8 +375,8 @@ def cmd_import(ws, a) -> int:
     if a.dry_run:
         print("dry run: nothing written")
     else:
-        for addr, g in changed_graphs.items():
-            ws.save(g)
+        ws.save_many(changed_graphs.values())
+        for addr in changed_graphs:
             print(f"saved {addr}")
     return 1 if conflicts or missing else 0
 
@@ -313,19 +385,13 @@ def cmd_import(ws, a) -> int:
 
 
 def lint_dialogue(ws, g: Graph, locales: List[Tuple[str, int]]):
-    from .lint import ERROR, INFO, WARNING, Issue
-
     name = g.loaded.slot.address
     out = []
-    actors = {
-        p.get("_keyName")
-        for p in ((g.data.get("derivedData") or {}).get("actorParameters") or [])
-        if isinstance(p, dict)
-    }
-    uids = {n.get("_UID") for n in g.nodes if n.get("_UID")}
+    actors = {p.get("_keyName") for p in g.actors}
+    uids = {n.get(NODE_UID) for n in g.nodes if n.get(NODE_UID)}
     for n in g.nodes:
         at = f"#{g.nid(n)}"
-        t = simple_name(n.get("$type", ""))
+        t = simple_name(fsjson.type_name(n))
         actor = n.get("_actorName")
         if (
             actor
@@ -337,7 +403,7 @@ def lint_dialogue(ws, g: Graph, locales: List[Tuple[str, int]]):
                 Issue(name, at, WARNING, "unknown-actor", f"actor {actor!r} is not among the tree's actor parameters")
             )
         if t == "Jumper":
-            uid = (n.get("_sourceNodeUID") or {}).get("_targetNodeUID")
+            uid = jump_target(n)
             if not uid or uid not in uids:
                 out.append(Issue(name, at, ERROR, "jump-missing", f"Jump target {uid or '(none)'} does not exist"))
         if t == "MultipleChoiceNode":
@@ -353,14 +419,12 @@ def lint_dialogue(ws, g: Graph, locales: List[Tuple[str, int]]):
             )
         tr = translations(st)
         for lname, val in locales:
-            if not (tr.get(val) or "").strip():
+            if not translation(tr, (lname, val)).strip():
                 out.append(Issue(name, at, INFO, "missing-translation", f"no {lname} text"))
     return out
 
 
 def cmd_lint(ws, a) -> int:
-    from .lint import ERROR, INFO, WARNING
-
     graphs = dt_graphs(ws, a.graphs)
     locales = [resolve_locale(ws, t.strip()) for t in (a.locales or "").split(",") if t.strip()]
     issues = [i for g in graphs for i in lint_dialogue(ws, g, locales)]
@@ -380,17 +444,6 @@ def cmd_lint(ws, a) -> int:
     return 1 if any(i.severity == ERROR for i in issues) else 0
 
 
-def _guard(fn):
-    def run(ws, a):
-        try:
-            return fn(ws, a)
-        except DialogueError as e:
-            print(f"error: {e}", file=sys.stderr)
-            return 1
-
-    return run
-
-
 def register(sub) -> None:
     s = sub.add_parser("dt", help="Dialogue Tree texts: export / import (CSV, JSON) and checks")
     ds = s.add_subparsers(dest="dt_cmd", required=True)
@@ -403,14 +456,14 @@ def register(sub) -> None:
     e.add_argument(
         "--assign-uids", action="store_true", help="give statement nodes without _UID one first (saves the graphs)"
     )
-    e.set_defaults(func=_guard(cmd_export))
+    e.set_defaults(func=cmd_export)
 
     i = ds.add_parser(
         "import", help="update texts, meta and translations from an exported file (structure is untouched)"
     )
     i.add_argument("file")
     i.add_argument("--dry-run", action="store_true")
-    i.set_defaults(func=_guard(cmd_import))
+    i.set_defaults(func=cmd_import)
 
     li = ds.add_parser(
         "lint", help="empty lines, choices leading nowhere, broken jumps, unknown actors, missing translations"
@@ -419,4 +472,4 @@ def register(sub) -> None:
     li.add_argument("--locales", help="report statements without these translations")
     li.add_argument("--min", choices=["info", "warning", "error"], default="info")
     li.add_argument("--json", action="store_true")
-    li.set_defaults(func=_guard(cmd_lint))
+    li.set_defaults(func=cmd_lint)

@@ -24,21 +24,24 @@ Run commands from anywhere inside the Unity project (or pass `--project <root>`)
 
 Below, `nodecanvas-cli` stands for whichever of these works.
 
-The first run in a big project scans assets and C# sources and caches the results (~1–3 s); later runs are fast.
+The first run indexes project files. Repeated `refs` searches reuse unchanged graphs. For a fresh
+scan without reading or writing caches, set `NODECANVAS_CLI_NO_CACHE=1`.
 
 ## Reading graphs
 
 | Command | Use it to |
 |---|---|
 | `nodecanvas-cli list [--kind bt\|fsm\|dt]` | see all graphs, their node counts and which subgraphs they use |
-| `nodecanvas-cli show <graph> [--node N] [--depth D] [--expand] [--positions]` | read a graph; `--expand` inlines subtrees/nested graphs, `--positions` appends editor coordinates `@(x,y)` |
+| `nodecanvas-cli show <graph> [--node N] [--depth D] [--expand] [--expand-depth N] [--positions]` | read a graph; `--expand` inlines nested graphs (default 3 levels), `--positions` appends editor coordinates `@(x,y)` |
 | `nodecanvas-cli vars <graph>` | blackboard variables, values, and which nodes use each |
-| `nodecanvas-cli node <graph> <id>...` | a node in the exact spec form `apply` accepts — copy it to add a similar node (`--raw` for the serialized JSON, rarely needed) |
+| `nodecanvas-cli node <graph> <id>...` | a node in the exact spec form `apply` accepts — reuse it in the same graph or use `copy` to rebind object indices across graphs (`--raw` for the serialized JSON, rarely needed) |
 | `nodecanvas-cli diff <graph> [--rev HEAD] [--positions]` | compact before/after of a graph against a git revision — use it to review edits; `--positions` also shows moved nodes |
 
 `<graph>` is a file path, a file name (`Guard_Attack_BehaviourTree`), a unique prefix (`Guard_Attack`),
 or `Scene.unity:GameObject` / `Prefab.prefab:GameObject` for graphs bound to a GraphOwner. When a
-name matches graphs of different kinds (`X_BehaviourTree` and `X_FSM`), add `--kind bt|fsm|dt`.
+name matches graphs of different kinds (`X_BehaviourTree` and `X_FSM`), add `--kind bt|fsm|dt`. An exact
+match with the wrong kind stops the command. For duplicate GameObject names copy the full address
+including the `#fileID` suffix from `list`.
 
 Notation in `show`:
 
@@ -97,6 +100,9 @@ their defaults are shown with their real meaning (taken from the project's C# so
   (`referenced by: …Kai_BotData.asset (BotData).fsm`: a ScriptableObject, a component in a prefab or scene, an
   Addressables reference). `owners --all` — table of every graph; graphs nothing in assets refers to are flagged
   (they may still be loaded from code). `refs <graph>` lists these references too.
+  If code assigns the graph, confirm the assignment and add the exact owner address to
+  `nodecanvas-cli.json`, for example `{"owners":{"assigned_at_runtime":["Assets/Prefabs/Agent.prefab:Agent"]}}`.
+  This owner then appears under runtime assignments, with `runtime-graph` at `lint --min info`.
 - `nodecanvas-cli blackboards [--global]` — Blackboard / GlobalBlackboard components and AssetBlackboards
   with their variables.
 - `vars` and `show` mark variables that are not on the graph's own blackboard with their source:
@@ -176,6 +182,10 @@ object references nothing uses (`stale-object-ref`), too many children for a nod
 `m_Name` differs from the file name (`name-mismatch`, warning — e.g. after renaming the file outside Unity). It exits with 1 when there are errors. Run it
 after C# refactors that touch types used by graphs.
 
+Check stderr for skipped files. A full `lint --json` reports `unreadable-graph`, `unreadable-owner`
+and `duplicate-guid` as errors. Resolve the affected files before a project-wide rename. For an
+intentional single-graph edit, limit the refactor with `--graph`.
+
 Type contracts: `param-type-mismatch` (a task or node parameter, generic ones included: `SetVariable<A.Pawn>` bound
 to a variable of `B.Pawn`), `mapping-type-mismatch` (a subgraph mapping, in each direction it flows) and
 `arg-type-mismatch` (a reflection argument, with a `fix:` op when another overload fits) follow NodeCanvas's own
@@ -192,6 +202,10 @@ conversions, comparing full type names:
 | A type outside the sources | not reported (info for a mapping) |
 
 Unity reports none of these, since such types do convert (to null): the static checks are what catches them.
+
+FSM reachability starts from the initial state and every independent entry, including `AnyState`.
+When a subgraph variable has disappeared, `stale-mapping` proposes `prune-mapping` with its full ID.
+Review the child blackboard before applying the fix. The operation checks the ID again at edit time.
 
 `stale-mapping-type`: a mapping stores the type of the subgraph's variable, and after that type changes it stays old
 until the node is drawn in the editor. NodeCanvas converts values to the stored type, then casts them to the
@@ -229,12 +243,18 @@ back to the short name on load, so Unity loads the graph and `verify --unity` re
 
 ## Checking graphs in the Unity Editor
 
-`nodecanvas-cli verify --unity <graph>...` (or `--changed` for graphs in files changed since `HEAD`) asks the
-open Unity Editor to re-import each graph, deserialize and validate it, and reports what NodeCanvas sees:
-node/task errors shown red in the graph editor (missing tasks, missing reflected members), Missing
+`nodecanvas-cli verify --unity <graph>...` asks the open Editor to deserialize and validate a private
+copy of each graph from disk. It matches Unity objects to the file's reference slots by GUID and
+file ID. For `unresolved-reference`, check the reported slot and asset before editing. The output
+includes node/task errors shown in the graph editor (missing tasks, missing reflected members), Missing
 wrappers left after loading, overloads resolved by name fallback, node/variable counts that differ from
-the file, and console errors logged meanwhile. Every static lint error and type-contract warning for the
-graph is added (`[mapping-type-mismatch] …`), because Unity cannot see those: an error makes the graph `FAIL`, a
+the file, and console errors logged meanwhile. `--changed` includes edited graphs, graphs that call into types
+declared in edited C# files or their derived types, and their direct parent graphs.
+
+`lost-binding` makes verification fail when a signature fallback drops a blackboard binding on an argument,
+return value or comparison value. Verification also checks for losses already saved in the working tree
+when it can match a call with a changed signature to its version at Git `HEAD`. Every static lint error
+and type-contract warning for the graph is added (`[mapping-type-mismatch] …`), because Unity cannot see those: an error makes the graph `FAIL`, a
 warning prints under `ok`. It waits for script compilation first, and for an Editor that is reloading scripts
 (right after `unity recompile`, say); a project in Safe Mode is reported with its compile errors, and an Editor
 stopped on a modal dialog is reported with the dialog's title (answer it in the Editor or with
@@ -242,8 +262,14 @@ stopped on a modal dialog is reported with the dialog's title (answer it in the 
 reachable (it needs the `unity` CLI 1.0+ and the project's `com.unity.pipeline` package; `unity pipeline install`
 adds it, `unity pipeline upgrade` updates an old one). Use it after edits when an Editor is
 open, instead of asking the user to open the graph. Graphs bound in scenes are checked only when the
-scene is open. `--resave` lets NodeCanvas re-serialize graph assets (drops recoverable Missing
-wrappers); it changes files, so use it only when asked.
+scene is open. Check for `scene-not-open` skips in the output. Compilation errors stop verification
+even if Unity reports ready. Read-only checks can retry across a script reload.
+
+Use `--resave` only when asked, in Edit Mode. It can remove recoverable Missing wrappers from standalone
+assets. Validation errors, lost bindings, unexpected node or variable counts, a different start node,
+or a serialization mismatch prevent saving. Inspect unsaved Editor data (`editor-dirty`) and changes on
+disk (`file-changed`) before retrying. A lost connection never triggers an automatic save retry.
+Check `saved` in the JSON output for actual writes. An unchanged asset can pass with `saved: false`.
 
 ## Editing graphs
 
@@ -251,7 +277,8 @@ wrappers); it changes files, so use it only when asked.
 2. To learn how to write a node, print a similar existing one with `nodecanvas-cli node <graph> <id>` and
    adapt it. For a task or node type you have not seen yet: `nodecanvas-cli types <Name>` (fields, defaults,
    enum values, and what each field means when the source has a `[Tooltip]`) or `nodecanvas-cli types --role action|condition|bt|composite|decorator|fsm|dt`.
-   For reflection tasks: `nodecanvas-cli members <Type> [filter]` lists callable properties/methods.
+   For reflection tasks, `nodecanvas-cli members <Type> [filter] [--all] [--json]` lists properties and
+   method overloads. JSON includes the declaring type, parameter types and method modifiers.
 3. Write a JSON array of operations and run `nodecanvas-cli apply <graph> ops.json --dry-run` (or `-` for stdin).
    Read the printed before/after diff (blackboard changes follow it as `vars:` lines: `+`/`-` added or removed,
    `~` renamed, retyped, new value, public/private) and the `layout:` summary under it — it says how many nodes were
@@ -267,8 +294,11 @@ are checked on the final state, so operations can be in any order that makes sen
 batch always refer to the graph as it was before the batch; give new nodes an `"id"` alias to reference
 them later in the same batch. New and moved nodes are placed on the editor grid by their estimated size
 (children 100 px below the parent's bottom edge, 60 px between neighbours' edges); `{"op": "simplify"}` removes
-Merge nodes left with a single parent. To tidy a whole tree run `nodecanvas-cli layout <graph>`; add `--unity` only
-when the user wants exact sizes from the open Editor, it fails without one.
+Merge nodes left with a single parent. To tidy a whole tree run `nodecanvas-cli layout <graph>`.
+Add `--unity` for measurements in the open Editor. A prefab or scene graph needs the owner address
+from `list`. Open and save a scene before measuring it. The Editor restores the previous subgraph and
+selection. `nodecanvas-cli calibrate --unity [graph...]` measures standalone assets by default and accepts
+bound graphs by address. `--write` saves the fitted `layout.char_width` only after all graphs match.
 
 ```json
 [
@@ -294,6 +324,10 @@ non-trivial batch (FSM transitions, dialogue choices, subgraph variable maps, va
 
 ## Things to keep in mind
 
+- A file changed since loading must be read again before saving. Multi-file edits are staged together
+  and attempt rollback on failure. Check the diff if a process was interrupted.
+- Copying across files requires portable references. If an unknown integer may be a Unity object index,
+  restore the C# type declaration before transferring it. File-local references cannot move across files.
 - Ask before editing graphs the user did not mention, and keep edits minimal: the diff Unity shows in
   version control is the user's review surface. nodecanvas-cli keeps unrelated bytes unchanged, but node ids
   are renumbered the way the NodeCanvas editor does it, so the JSON diff can be larger than the change.

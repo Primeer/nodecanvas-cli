@@ -6,28 +6,23 @@ import re
 from typing import Any, Dict, List, Optional
 
 from .csharp import ClassDecl
-from .model import NESTED_KEYS, Graph
-from .render import UNITY_OBJECT_BASES, _bb_inner
-from .schema import Schema, short_generic, simple_name
+from .model import Graph
+from .owners import find_external_var
+from .schema import Schema, short_generic, simple_name, variable_value_type
+from .serialized import (
+    FIELD_TASKS,
+    KIND_NAMESPACES,
+    REFLECTION,
+    VECTOR_COMPONENTS,
+    bb_inner,
+    declared_task,
+    dict_args,
+    is_unity_object,
+    reflection_field,
+)
 from .typenames import ALIASES
 
-REFLECTION = {
-    "ExecuteFunction_Multiplatform": "call",
-    "CheckFunction_Multiplatform": "check",
-    "CheckProperty_Multiplatform": "check",
-    "GetProperty_Multiplatform": "get",
-}
-FIELD_TASKS = {"GetField": "get", "SetField": "set", "CheckField": "check"}
 COMPARE_SYMBOLS = {"GreaterThan": ">", "LessThan": "<", "GreaterOrEqualTo": ">=", "LessOrEqualTo": "<="}
-VECTOR_COMPONENTS = {
-    "Vector2": "xy",
-    "Vector2Int": "xy",
-    "Vector3": "xyz",
-    "Vector3Int": "xyz",
-    "Vector4": "xyzw",
-    "Quaternion": "xyzw",
-    "Color": "rgba",
-}
 
 
 class Speccer:
@@ -42,28 +37,29 @@ class Speccer:
         out: Dict[str, Any] = {"$type": self._type_name(node.get("$type", ""))}
         out.update(self.fields(node, skip={"_position", "_variablesMap"}))
         if node.get("_variablesMap"):
-            out["map"] = self.mapping(node)
+            mapping = self.mapping(node)
+            if mapping is None:
+                out["_variablesMap"] = {"raw": node["_variablesMap"]}
+            else:
+                out["map"] = mapping
         return out
 
     def task(self, task: Any) -> Any:
         if not isinstance(task, dict) or "$type" not in task:
             return task
         name = simple_name(task["$type"])
-        if name in REFLECTION and task["$type"].startswith("NodeCanvas.Tasks."):
+        field = reflection_field(task["$type"])
+        info = task.get(field) if field else None
+        if isinstance(info, dict) and isinstance(info.get("_baseInfo"), str):
             try:
-                return self.reflection(task, REFLECTION[name])
+                if name in REFLECTION:
+                    return self.reflection(task, REFLECTION[name])
+                if name in FIELD_TASKS:
+                    return self.field_task(task, FIELD_TASKS[name])
+                if name == "SetProperty_Multiplatform":
+                    return self.set_property(task)
             except (KeyError, ValueError, IndexError):
-                pass
-        if name in FIELD_TASKS and task["$type"].startswith("NodeCanvas.Tasks."):
-            try:
-                return self.field_task(task, FIELD_TASKS[name])
-            except (KeyError, ValueError, IndexError, AttributeError):
-                pass
-        if name == "SetProperty_Multiplatform" and task["$type"].startswith("NodeCanvas.Tasks."):
-            try:
-                return self.set_property(task)
-            except (KeyError, ValueError, IndexError, AttributeError):
-                pass
+                pass  # The short form cannot faithfully describe this binding.
         if name in ("ConditionList", "ActionList") and set(task) <= {"conditions", "actions", "$type"}:
             return [self.task(t) for t in task.get("conditions") or task.get("actions") or []]
         out: Dict[str, Any] = {"$type": self._type_name(task["$type"])}
@@ -92,7 +88,7 @@ class Speccer:
 
     def value(self, v: Any, ftype: Optional[str], ctx: Optional[ClassDecl]) -> Any:
         t = re.sub(r"\s+", "", ftype or "")
-        inner = _bb_inner(t)
+        inner = bb_inner(t)
         if inner is not None:
             return self.param(v, inner, ctx)
         if t == "BBParameter" or t.startswith("BBObjectParameter"):
@@ -100,6 +96,9 @@ class Speccer:
             if isinstance(v, dict) and "_value" in v and not (v.get("_name") or v.get("_targetVariableID")):
                 return {"raw": v}
             return self.param(v, None, ctx)
+        typed = declared_task(v, t)
+        if typed is not v:
+            return self.fields(typed, skip=set())
         if isinstance(v, dict) and "$type" in v and self.schema.role(v["$type"]) in ("action", "condition", "task"):
             return self.task(v)
         if t in ("ActionTask", "ConditionTask") and v is None:
@@ -115,7 +114,11 @@ class Speccer:
         if d.get("_name") or d.get("_targetVariableID"):
             return self.var_ref(d)
         if "_value" in d:
-            return self.literal(d["_value"], inner or d.get("_type"), ctx)
+            value = self.literal(d["_value"], inner or d.get("_type"), ctx)
+            # The raw escape applies to the whole parameter, not just its payload.
+            if (isinstance(value, dict) and "raw" in value) or (isinstance(value, str) and value.startswith("$")):
+                return {"raw": d}
+            return value
         if not (set(d) - {"_type", "$type"}):
             return None
         return {"raw": d}
@@ -128,8 +131,6 @@ class Speccer:
         if d.get("_name") and "/" in d["_name"] and not vid:
             return "$" + d["_name"]
         if d.get("_name") and self.g.var_by_name(d["_name"]) is None:
-            from .owners import find_external_var
-
             ext = find_external_var(self.ws, self.g, d["_name"])
             if ext is not None and (not vid or ext.get("_id") == vid):
                 return "$" + d["_name"]
@@ -153,12 +154,12 @@ class Speccer:
             enum = self.schema.find(t) or self.schema.enum_for(t, ctx)
             if enum is not None and enum.kind == "enum":
                 return enum.enum_name(v)
-            if self._is_unity_object(t, ctx):
+            if is_unity_object(self.schema, t, ctx):
                 ref = self.g.ref(v)
                 if ref is None or ref.is_null:
-                    return None
-                path = self.ws.ref_path(ref)
-                return self.ws.ref_display(ref) if path else {"raw": v}
+                    return {"raw": v} if v else None
+                # Non-graph objects have no name-based syntax. Their indices are local to this graph.
+                return self.ws.graph_reference_name(ref) or {"raw": v}
         if isinstance(v, dict) and t:
             decl = self.schema.find(t) or self.schema.find_simple(simple.split("<")[0], ctx)
             if decl is not None and decl.kind in ("class", "struct"):
@@ -173,18 +174,6 @@ class Speccer:
         if isinstance(v, (dict, list)):
             return {"raw": v}
         return v
-
-    def _is_unity_object(self, t: str, ctx) -> bool:
-        name = t.split("<")[0].split(".")[-1]
-        if name in UNITY_OBJECT_BASES:
-            return True
-        decl = self.schema.find(t) or self.schema.find_simple(name, ctx)
-        if decl is None:
-            return False
-        return any(
-            any(re.sub(r"<.*>", "", b).split(".")[-1] in UNITY_OBJECT_BASES for b in c.bases)
-            for c in self.schema.chain(decl)
-        )
 
     # ------------------------------------------------------------------ special shapes
 
@@ -228,9 +217,9 @@ class Speccer:
             ret = task.get("returnValue") or {}
             if ret.get("_name") or ret.get("_targetVariableID"):
                 out["returns"] = self.var_ref(ret)
-        for k in ("_isDisabled", "_invert"):
-            if task.get(k):
-                out[k] = True
+        for flag in ("_isDisabled", "_invert"):
+            if task.get(flag):
+                out[flag] = True
         return out
 
     def field_task(self, task: dict, kind: str) -> Dict[str, Any]:
@@ -305,60 +294,54 @@ class Speccer:
             out["agent"] = self.var_ref(oa)
 
     def _flags(self, task: dict, out: Dict[str, Any], own: set) -> Dict[str, Any]:
-        for k in ("_isDisabled", "_invert"):
-            if task.get(k):
-                out[k] = True
+        for flag in ("_isDisabled", "_invert"):
+            if task.get(flag):
+                out[flag] = True
         extra = set(task) - own - {"overrideAgent", "_isDisabled", "_invert", "$type"}
         if extra:
             raise ValueError(f"unexpected keys {sorted(extra)}")
         return out
 
-    def mapping(self, node: dict) -> Dict[str, Any]:
-        sub = None
-        for k in NESTED_KEYS:
-            v = node.get(k)
-            if isinstance(v, dict) and "_value" in v:
-                ref = self.g.ref(v["_value"])
-                sub = self.ws.ref_graph(ref) if ref is not None else None
-        names = {x.get("_id"): x.get("_name") for x in sub.variables.values()} if sub is not None else {}
+    def mapping(self, node: dict) -> Optional[Dict[str, Any]]:
+        """Use the short map only when it represents the complete saved mapping."""
+        ref = self.g.subgraph_ref(node)
+        sub = self.ws.ref_graph(ref) if ref is not None else None
+        if sub is None:
+            return None
         out: Dict[str, Any] = {}
         for m in node.get("_variablesMap") or []:
-            key = names.get(m.get("_targetSubGraphVariableID"), m.get("_targetSubGraphVariableID"))
+            var = sub.var_by_id(m.get("_targetSubGraphVariableID"))
+            if var is None or m.get("_type") != variable_value_type(var):
+                return None
+            key = var.get("_name")
+            if not key or key in out:
+                return None
             r, w = m.get("_canRead", False), m.get("_canWrite", False)
             arrow = "<->" if r and w else ("->" if r else "<-")
             if m.get("_name") or m.get("_targetVariableID"):
-                out[key] = arrow + self.var_ref(m) if isinstance(self.var_ref(m), str) else {"raw": m}
+                parent = self.var_ref(m)
+                if not isinstance(parent, str):
+                    return None
+                out[key] = arrow + parent
             else:
                 lit = self.literal(m.get("_value"), m.get("_type"), None)
-                out[key] = lit if not r else {"raw": m}
+                if (
+                    r
+                    or (isinstance(lit, dict) and "raw" in lit)
+                    or (isinstance(lit, str) and lit.lstrip().startswith(("$", "->", "<-", "→", "←", "↔")))
+                ):
+                    return None
+                out[key] = lit
         return out
 
     def _type_name(self, full: str) -> str:
         name = short_generic(full)
         if "<" in name:
             return self.schema.display(full)
-        cands = [c for c in self.schema._load_simple(simple_name(full)) if c.kind == "class"]
+        cands = [c for c in self.schema.lookup(simple_name(full)) if c.kind == "class"]
         return name if len(cands) <= 1 or self._unique_in_kind(full, cands) else full
 
     def _unique_in_kind(self, full: str, cands: List[ClassDecl]) -> bool:
-        from .build import KIND_NAMESPACES
-
         ns = KIND_NAMESPACES.get(self.g.kind)
         same = [c for c in cands if ns and c.namespace == ns]
         return len(same) == 1 and same[0].full_name == full.split("[")[0]
-
-
-def dict_args(t: Optional[str]):
-    """``Dictionary<K, V>`` -> ``(K, V)`` (top-level comma), else ``None``."""
-    import re as _re
-
-    m = _re.match(r"^\s*(?:System\.Collections\.Generic\.)?Dictionary<(.+)>\s*$", t or "")
-    if not m:
-        return None
-    body, depth = m.group(1), 0
-    for i, ch in enumerate(body):
-        depth += ch == "<"
-        depth -= ch == ">"
-        if ch == "," and depth == 0:
-            return body[:i].strip(), body[i + 1 :].strip()
-    return None

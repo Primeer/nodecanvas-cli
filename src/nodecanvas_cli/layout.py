@@ -15,11 +15,12 @@ With ``sizing: fixed`` every node has size zero, so the same formulas measure di
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Set, Tuple
+from typing import AbstractSet, Dict, List, Optional, Set, Tuple
 
 from .config import Layout
-from .model import Graph
+from .model import Graph, subtree, tree_depths
 from .nodesize import MIN_SIZE, Size
+from .serialized import set_position
 
 MAX_PASSES = 200
 
@@ -49,40 +50,34 @@ class Layouter:
         return self.snap_up(w), self.snap_up(h)
 
     @staticmethod
-    def pos(n: dict) -> Optional[tuple]:
+    def pos(n: dict) -> Optional[Tuple[float, float]]:
         p = n.get("_position")
         if not isinstance(p, dict):
             return None
         return float(p.get("x", 0.0)), float(p.get("y", 0.0))
 
-    def set(self, n: dict, x: float, y: float) -> None:
-        from .ops import set_position
+    def coordinates(self, n: dict) -> Tuple[float, float]:
+        """Omitted Vector2 coordinates default to the origin, still unplaced for layout."""
+        return self.pos(n) or (0.0, 0.0)
 
+    def set(self, n: dict, x: float, y: float) -> None:
         set_position(n, x, y)
 
     def right(self, n: dict) -> float:
-        return self.pos(n)[0] + self.size(n)[0]
+        return self.coordinates(n)[0] + self.size(n)[0]
 
     def below(self, n: dict) -> float:
         """Where a child of ``n`` starts."""
-        return self.pos(n)[1] + self.size(n)[1] + self.cfg.level_gap
+        return self.coordinates(n)[1] + self.size(n)[1] + self.cfg.level_gap
 
     def child_shift(self, n: dict) -> float:
         """How far below ``n``'s top a child starts."""
         return self.size(n)[1] + self.cfg.level_gap
 
     def subtree(self, n: dict) -> List[dict]:
-        out, seen, stack = [], set(), [n]
-        while stack:
-            m = stack.pop()
-            if id(m) in seen:
-                continue
-            seen.add(id(m))
-            out.append(m)
-            stack.extend(self.g.children(m))
-        return out
+        return subtree(self.g, n)
 
-    def translate(self, roots: List[dict], dx: float, dy: float, keep: Set[int] = frozenset()) -> None:
+    def translate(self, roots: List[dict], dx: float, dy: float, keep: AbstractSet[int] = frozenset()) -> None:
         """Shift the subtrees of ``roots`` by (dx, dy); nodes whose id is in ``keep`` stay put."""
         seen: Set[int] = set(keep)
         for r in roots:
@@ -98,17 +93,19 @@ class Layouter:
         return ps[0] if ps else None
 
     def ancestors(self, n: dict) -> List[dict]:
-        out, cur, guard = [], self.parent(n), 0
-        while cur is not None and guard < 10000:
+        out = []
+        seen = {id(n)}
+        cur = self.parent(n)
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
             out.append(cur)
             cur = self.parent(cur)
-            guard += 1
         return out
 
     def overlaps(self, a: dict, b: dict) -> bool:
         """The rectangles of ``a`` and ``b``, with the gaps a row and half a level, intersect."""
-        ax, ay = self.pos(a)
-        bx, by = self.pos(b)
+        ax, ay = self.coordinates(a)
+        bx, by = self.coordinates(b)
         return self._hit((ax, ay), self.size(a), (bx, by), self.size(b))
 
     def _hit(self, ap: Tuple[float, float], asize: Size, bp: Tuple[float, float], bsize: Size) -> bool:
@@ -163,20 +160,20 @@ class Layouter:
             (kids[j] for j in range(i + 1, len(kids)) if id(kids[j]) in positioned and self.pos(kids[j])), None
         )
         w = self.size(n)[0]
-        if left is not None and right is not None and self.pos(right)[0] - self.right(left) >= w + 2 * gap:
-            x = self.right(left) + (self.pos(right)[0] - self.right(left) - w) / 2
+        if left is not None and right is not None and self.coordinates(right)[0] - self.right(left) >= w + 2 * gap:
+            x = self.right(left) + (self.coordinates(right)[0] - self.right(left) - w) / 2
         elif left is not None:
             x = self.right(left) + gap
         elif right is not None:
-            x = self.pos(right)[0] - gap - w
+            x = self.coordinates(right)[0] - gap - w
         else:
             x = self._row_slots(kids, px + self.size(p)[0] / 2)[i]
         y = max(
-            [self.pos(q)[1] + self.child_shift(q) for q in self.g.parents(n) if self.pos(q) is not None]
+            [self.coordinates(q)[1] + self.child_shift(q) for q in self.g.parents(n) if self.pos(q) is not None]
             or [self.cfg.level_gap]
         )
         if self.content:
-            y = max([y] + [self.pos(s)[1] for s in (left, right) if s is not None])
+            y = max([y] + [self.coordinates(s)[1] for s in (left, right) if s is not None])
         x, y = self.snap(x), self.snap(y)
         cur = self.pos(n)
         if cur is None:
@@ -191,7 +188,7 @@ class Layouter:
         kids = [k for k in self.g.children(n) if self.pos(k) is None]
         if not kids:
             return
-        slots = self._row_slots(kids, self.pos(n)[0] + self.size(n)[0] / 2)
+        slots = self._row_slots(kids, self.coordinates(n)[0] + self.size(n)[0] / 2)
         y = self.snap(self.below(n))
         for k, x in zip(kids, slots):
             self.set(k, self.snap(x), y)
@@ -202,7 +199,7 @@ class Layouter:
         for i in range(1, len(kids)):
             if self.pos(kids[i - 1]) is None or self.pos(kids[i]) is None:
                 continue
-            need = self.right(kids[i - 1]) + self.cfg.sibling_gap - self.pos(kids[i])[0]
+            need = self.right(kids[i - 1]) + self.cfg.sibling_gap - self.coordinates(kids[i])[0]
             if need > 0:
                 self.translate(kids[i:], self.snap_up(need), 0.0)
 
@@ -234,7 +231,7 @@ class Layouter:
         branch_o, cur = other, self.parent(other)
         while cur is not None and id(cur) not in n_ids:
             branch_o, cur = cur, self.parent(cur)
-        past_other = self.snap_up(self.right(other) + gap - self.pos(m)[0])
+        past_other = self.snap_up(self.right(other) + gap - self.coordinates(m)[0])
         if cur is None:
             # unrelated tree (another root or an orphan): move our own top branch right
             self.move_mine([n_path[-1]], n, mine, other, past_other)
@@ -245,7 +242,7 @@ class Layouter:
         i_n = next(k for k, c in enumerate(kids) if c is branch_n)
         i_o = next(k for k, c in enumerate(kids) if c is branch_o)
         if i_o > i_n:
-            self.translate(kids[i_o:], self.snap_up(self.right(m) + gap - self.pos(other)[0]), 0.0, keep=mine)
+            self.translate(kids[i_o:], self.snap_up(self.right(m) + gap - self.coordinates(other)[0]), 0.0, keep=mine)
         else:
             self.move_mine(kids[i_n:], n, mine, branch_o, past_other)
 
@@ -254,69 +251,61 @@ class Layouter:
         keep = {id(m) for m in self.subtree(stay)} - mine
         self.translate(roots + [n], dx, 0.0, keep=keep)
 
-    def _depths(self, root: dict) -> Dict[int, int]:
-        """Longest path from ``root``: a Merge goes below all of its parents."""
-        limit = len(self.g.nodes)
-        depth: Dict[int, int] = {}
-        stack = [(root, 0)]
+    def _layout_tree(
+        self, root: dict, owners: Optional[Dict[int, dict]] = None
+    ) -> Tuple[List[dict], Dict[int, List[dict]]]:
+        """Pick one parent per shared node and give both layout modes a bottom-up traversal."""
+        order: List[dict] = []
+        children: Dict[int, List[dict]] = {}
+        stack: List[Tuple[dict, Optional[dict]]] = [(root, None)]
         while stack:
-            n, d = stack.pop()
-            if depth.get(id(n), -1) >= d or d > limit:
+            node, parent = stack.pop()
+            if id(node) in children:
                 continue
-            depth[id(n)] = d
-            stack.extend((k, d + 1) for k in self.g.children(n))
-        return depth
+            if parent is not None:
+                if owners is not None and owners.get(id(node)) is not parent:
+                    continue
+                children[id(parent)].append(node)
+            children[id(node)] = []
+            order.append(node)
+            stack.extend((k, node) for k in reversed(self.g.children(node)))
+        return order, children
 
     def _slot_lefts(self, root: dict) -> Dict[int, float]:
-        """Left edges where leaves take consecutive slots, so subtrees never reach under each other, parents
-        centre over their children, and a parent wider than its children pushes them apart."""
+        """Measure each branch from the leaves up, then propagate offsets down from the root."""
         gap = self.cfg.sibling_gap
+        order, children = self._layout_tree(root)
+        offsets: Dict[int, float] = {id(root): 0.0}
+        widths: Dict[int, float] = {}
         centres: Dict[int, float] = {}
-        order: List[dict] = []
-        seen: Set[int] = set()
-        cursor = [0.0]
-
-        def visit(n: dict) -> float:
-            seen.add(id(n))
-            start, first = cursor[0], len(order)
-            order.append(n)
-            w = self.size(n)[0]
-            kids = [k for k in self.g.children(n) if id(k) not in seen]
-            if not kids:
-                c = start + w / 2
-                cursor[0] = start + w + gap
-            else:
-                xs = [visit(k) for k in kids]
-                c = (xs[0] + xs[-1]) / 2
-                short = start - (c - w / 2)
-                if short > 0:
-                    for m in order[first + 1 :]:
-                        centres[id(m)] += short
-                    c += short
-                    cursor[0] += short
-                cursor[0] = max(cursor[0], c + w / 2 + gap)
-            centres[id(n)] = c
-            return c
-
-        visit(root)
-        return {id(m): centres[id(m)] - self.size(m)[0] / 2 for m in order}
+        for node in reversed(order):
+            w = self.size(node)[0]
+            cursor = 0.0
+            xs = []
+            for child in children[id(node)]:
+                offsets[id(child)] = cursor
+                xs.append(cursor + centres[id(child)])
+                cursor += widths[id(child)] + gap
+            centre = (xs[0] + xs[-1]) / 2 if xs else w / 2
+            shift = max(0.0, w / 2 - centre)
+            if shift:
+                for child in children[id(node)]:
+                    offsets[id(child)] += shift
+            centres[id(node)] = centre + shift
+            widths[id(node)] = shift + max(cursor - gap, centre + w / 2)
+        for node in order:
+            for child in children[id(node)]:
+                offsets[id(child)] += offsets[id(node)]
+        return {id(n): offsets[id(n)] + centres[id(n)] - self.size(n)[0] / 2 for n in order}
 
     def _owners(self, root: dict, depth: Dict[int, int]) -> Dict[int, dict]:
-        """The parent each node is laid out under: the shallowest one, the first reached on ties. This keeps
-        the Merge of ``BinarySelector[X, Merge]`` with ``X -> Merge`` beside X, as a child of the selector."""
+        """Use the shallowest parent, preferring the first reached on ties."""
         owners: Dict[int, dict] = {}
-        seen: Set[int] = set()
-
-        def walk(n: dict) -> None:
-            seen.add(id(n))
+        for n in self.subtree(root):
             for k in self.g.children(n):
                 o = owners.get(id(k))
                 if o is None or depth[id(n)] < depth[id(o)]:
                     owners[id(k)] = n
-                if id(k) not in seen:
-                    walk(k)
-
-        walk(root)
         return owners
 
     def _contour_lefts(self, root: dict, depth: Dict[int, int], rows: Dict[int, float]) -> Optional[Dict[int, float]]:
@@ -326,23 +315,29 @@ class Layouter:
         the gaps exact. ``None`` when the walk missed a node, which takes a cycle in the graph."""
         gap, grid = self.cfg.sibling_gap, self.cfg.grid
         owners = self._owners(root, depth)
+        order, children = self._layout_tree(root, owners)
+        if len(order) != len(depth):
+            return None
         lefts: Dict[int, float] = {}
-        seen: Set[int] = set()
+        branches: Dict[int, Tuple[List[dict], Dict[int, Tuple[float, float]]]] = {}
 
         def widen(contour: Dict[int, Tuple[float, float]], row: int, lo: float, hi: float) -> None:
             cur = contour.get(row)
             contour[row] = (lo, hi) if cur is None else (min(cur[0], lo), max(cur[1], hi))
 
-        def visit(n: dict) -> Tuple[List[dict], Dict[int, Tuple[float, float]]]:
-            seen.add(id(n))
-            members: List[dict] = [n]
+        for n in reversed(order):
+            members: List[dict] = []
             contour: Dict[int, Tuple[float, float]] = {}
             first: Optional[float] = None
             last: Optional[float] = None
-            for k in self.g.children(n):
-                if id(k) in seen or owners[id(k)] is not n:
+            for k in children[id(n)]:
+                k_members, k_contour = branches.pop(id(k))
+                centre = lefts[id(k)] + self.size(k)[0] / 2
+                if last is None:
+                    # Reuse the first child's buffers. Unary chains then take linear space and time.
+                    members, contour = k_members, k_contour
+                    first = last = centre
                     continue
-                k_members, k_contour = visit(k)
                 common = [contour[r][1] + gap - v[0] for r, v in k_contour.items() if r in contour]
                 if common:
                     dx = max(common)
@@ -350,8 +345,7 @@ class Layouter:
                     dx = max(v[1] for v in contour.values()) + gap - min(v[0] for v in k_contour.values())
                 else:
                     dx = 0.0
-                centre = lefts[id(k)] + self.size(k)[0] / 2
-                if last is not None and centre + dx <= last:  # the editor sorts children by the centre
+                if centre + dx <= last:  # the editor sorts children by the centre
                     dx = self.snap_up(last + grid - centre)
                 for m in k_members:
                     lefts[id(m)] += dx
@@ -359,19 +353,17 @@ class Layouter:
                     widen(contour, r, lo + dx, hi + dx)
                 members += k_members
                 last = centre + dx
-                first = last if first is None else first
             w, h = self.size(n)
-            left = 0.0 if first is None else self.snap((first + last) / 2 - w / 2)
+            left = 0.0 if first is None or last is None else self.snap((first + last) / 2 - w / 2)
             lefts[id(n)] = left
             row = depth[id(n)]
             widen(contour, row, left, left + w)
-            if first is not None and h < rows[row]:
+            if first is not None and last is not None and h < rows[row]:
                 # n is shorter than its row: its edges cross the rest of the row, so a taller neighbour stays out
                 widen(contour, row, self.snap(first), self.snap_up(last))
-            return members, contour
-
-        visit(root)
-        return lefts if len(seen) == len(depth) else None
+            members.append(n)
+            branches[id(n)] = members, contour
+        return lefts
 
     def relayout(self, root: dict) -> None:
         """Explicit tidy layout of ``root``'s subtree. By node size, subtrees pack by their contours; with
@@ -383,7 +375,7 @@ class Layouter:
         parent = self.parent(root)
         top = self.below(parent) if parent is not None and self.pos(parent) is not None else rp[1]
         nodes = self.subtree(root)
-        depth = self._depths(root)
+        depth = tree_depths(self.g, root)
         rows: Dict[int, float] = {}
         for m in nodes:
             rows[depth[id(m)]] = max(rows.get(depth[id(m)], 0.0), self.size(m)[1])
@@ -408,14 +400,14 @@ class Layouter:
         src = next((p for p in self.g.parents(n) if self.pos(p)), None)
         others = [o for o in self.g.nodes if o is not n and self.pos(o)]
         if src is not None:
-            x, y = self.right(src) + gap, self.pos(src)[1]
+            x, y = self.right(src) + gap, self.coordinates(src)[1]
         elif others:
-            x, y = max(self.right(o) for o in others) + gap, min(self.pos(o)[1] for o in others)
+            x, y = max(self.right(o) for o in others) + gap, min(self.coordinates(o)[1] for o in others)
         else:
             x, y = 0.0, 0.0
         x, y = self.snap(x), self.snap(y)
         for _ in range(MAX_PASSES):
-            if not any(self._hit((x, y), size, self.pos(o), self.size(o)) for o in others):
+            if not any(self._hit((x, y), size, self.coordinates(o), self.size(o)) for o in others):
                 break
             y += size[1] + self.cfg.level_gap
         self.set(n, x, y)

@@ -1,30 +1,74 @@
 // nodecanvas-cli verify --unity: executed in the open Editor by `unity command script eval --file`
 // (Roslyn script mode; `eval_file` on a com.unity.pipeline older than 1.0).
 // Top-level statements ending in `return`; nodecanvas-cli substitutes TARGETS and RESAVE.
-var targets = new string[][] { /*TARGETS*/ };
+var fileHashes = new string[] { /*FILE_HASHES*/ };
+bool SameFile(string path, string expected) {
+    if (string.IsNullOrEmpty(expected)) return false;
+    using (var hash = System.Security.Cryptography.SHA256.Create())
+    using (var stream = System.IO.File.OpenRead(path)) {
+        return string.Equals(BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", ""), expected, StringComparison.OrdinalIgnoreCase);
+    }
+}
 var resave = /*RESAVE*/;
+var expectedNodes = new int[] { /*NODE_COUNTS*/ };
+var expectedVariables = new int[] { /*VARIABLE_COUNTS*/ };
+var canResave = new bool[] { /*CAN_RESAVE*/ };
 var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
 var nodeWarning = typeof(NodeCanvas.Framework.Node).GetMethod("GetWarningOrError", flags, null, Type.EmptyTypes, null);
 var taskWarning = typeof(NodeCanvas.Framework.Task).GetMethod("GetWarningOrError", flags, null, Type.EmptyTypes, null);
-Func<string, string> q = s => {
-    if (s == null) return "null";
-    var sb = new System.Text.StringBuilder("\"");
-    foreach (var ch in s) {
-        if (ch == '"' || ch == '\\') sb.Append('\\').Append(ch);
-        else if (ch == '\n') sb.Append("\\n");
-        else if (ch == '\r') sb.Append("\\r");
-        else if (ch == '\t') sb.Append("\\t");
-        else if (ch < ' ') sb.Append("\\u").Append(((int)ch).ToString("x4"));
-        else sb.Append(ch);
+/*JSON_STRING*/
+/*GRAPH_SOURCE*/
+// Take the snapshot without running serialization callbacks, which also clear HasChanged.
+Dictionary<string, string> BoundSlots(NodeCanvas.Framework.Task task) {
+    var slots = new Dictionary<string, string>();
+    Action<string, object> record = (slot, value) => {
+        var param = value as NodeCanvas.Framework.BBParameter;
+        if (param == null) return;
+        if (!string.IsNullOrEmpty(param.name)) slots[slot] = param.name;
+        else if (!string.IsNullOrEmpty(param.targetVariableID)) slots[slot] = param.targetVariableID;
+    };
+    var type = task.GetType();
+    var parameters = type.GetField("parameters", flags)?.GetValue(task) as System.Collections.IList;
+    if (parameters != null) {
+        for (var i = 0; i < parameters.Count; i++) record("argument " + (i + 1), parameters[i]);
     }
-    return sb.Append('"').ToString();
-};
+    record("argument 1", type.GetField("parameter", flags)?.GetValue(task));
+    record("return value", type.GetField("returnValue", flags)?.GetValue(task));
+    record("comparison value", type.GetField("checkValue", flags)?.GetValue(task));
+    return slots;
+}
+string SavedSignature(ParadoxNotion.Serialization.ISerializedReflectedInfo info) {
+    var type = info.GetType();
+    var parts = (type.GetField("_baseInfo", flags)?.GetValue(info) as string ?? "").Split('|');
+    var parameters = type.GetField("_paramsInfo", flags)?.GetValue(info) as string;
+    var generics = type.GetField("_genericArgumentsInfo", flags)?.GetValue(info) as string;
+    var suffix = string.IsNullOrEmpty(generics) ? "" : "<" + generics.Replace("|", ", ") + ">";
+    if (parts.Length < 2) return parts[0];
+    return parts[0] + "." + parts[1] + suffix + "(" + (parameters ?? "").Replace("|", ", ") + ")" +
+        (parts.Length > 2 ? " -> " + parts[2] : "");
+}
+string TaskLocation(NodeCanvas.Framework.Graph graph, NodeCanvas.Framework.Task task) {
+    var owner = graph.GetTaskParentElement(task);
+    var node = owner as NodeCanvas.Framework.Node;
+    if (node != null) return "#" + graph.allNodes.IndexOf(node);
+    var connection = owner as NodeCanvas.Framework.Connection;
+    if (connection != null) return "#" + graph.allNodes.IndexOf(connection.sourceNode) + "->#" + graph.allNodes.IndexOf(connection.targetNode);
+    return "task";
+}
 var logs = new List<string>();
+var consoleError = false;
 Application.LogCallback onLog = (text, trace, type) => {
-    lock (logs) { logs.Add("{\"type\":" + q(type.ToString()) + ",\"text\":" + q(text) + "}"); }
+    lock (logs) {
+        consoleError |= type == LogType.Error || type == LogType.Exception || type == LogType.Assert;
+        logs.Add("{\"type\":" + q(type.ToString()) + ",\"text\":" + q(text) + "}");
+    }
 };
 ParadoxNotion.Services.Logger.LogHandler onNcLog = m => {
-    lock (logs) { logs.Add("{\"type\":" + q(m.type.ToString()) + ",\"text\":" + q((m.tag != null ? "(" + m.tag + ") " : "") + m.text) + "}"); }
+    lock (logs) {
+        var type = m.type.ToString();
+        consoleError |= type == "Error" || type == "Exception" || type == "Assert";
+        logs.Add("{\"type\":" + q(type) + ",\"text\":" + q((m.tag != null ? "(" + m.tag + ") " : "") + m.text) + "}");
+    }
     return false;
 };
 var subscribersField = typeof(ParadoxNotion.Services.Logger).GetField("subscribers", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
@@ -36,49 +80,65 @@ foreach (var w in Resources.FindObjectsOfTypeAll<EditorWindow>()) {
 }
 
 var results = new List<string>();
-foreach (var t in targets) {
+for (var target = 0; target < targets.Length; target++) {
+    var t = targets[target];
     var path = t[0];
     var anchor = t[1];
     var issues = new List<string>();
-    Action<string, string, string> issue = (severity, at, text) => issues.Add("{\"severity\":" + q(severity) + ",\"at\":" + q(at) + ",\"text\":" + q(text) + "}");
-    lock (logs) { logs.Clear(); }
+    var validationError = false;
+    Action<string, string, string, string> reportIssue = (severity, at, text, code) => {
+        validationError |= severity == "error" || (text != null && text.StartsWith("* "));
+        issues.Add("{\"severity\":" + q(severity) + ",\"at\":" + q(at) + ",\"text\":" + q(text) + ",\"code\":" + q(code) + "}");
+    };
+    Action<string, string, string> issue = (severity, at, text) => reportIssue(severity, at, text, null);
+    lock (logs) { logs.Clear(); consoleError = false; }
     Application.logMessageReceivedThreaded += onLog;
     if (subscribers != null) subscribers.Insert(0, onNcLog);
     NodeCanvas.Framework.Graph graph = null;
-    var temporary = false;
+    NodeCanvas.Framework.Graph asset = null;
+    var different = false;
     var status = "ok";
     var saved = false;
     try {
-        if (anchor == "") {
-            AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
-            graph = AssetDatabase.LoadAssetAtPath<NodeCanvas.Framework.Graph>(path);
-            if (graph == null) { status = "not-loaded"; }
-            else if (!graph.SelfDeserialize()) { status = "deserialize-failed"; }
-            else { graph.Validate(); }
-        } else {
-            var owners = new List<NodeCanvas.Framework.GraphOwner>();
-            if (path.EndsWith(".unity")) {
-                var scene = UnityEngine.SceneManagement.SceneManager.GetSceneByPath(path);
-                if (!scene.isLoaded) { status = "scene-not-open"; }
-                else foreach (var root in scene.GetRootGameObjects()) owners.AddRange(root.GetComponentsInChildren<NodeCanvas.Framework.GraphOwner>(true));
-            } else {
-                AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
-                var go = AssetDatabase.LoadAssetAtPath<GameObject>(path);
-                if (go == null) status = "not-loaded";
-                else owners.AddRange(go.GetComponentsInChildren<NodeCanvas.Framework.GraphOwner>(true));
-            }
-            NodeCanvas.Framework.GraphOwner owner = null;
-            foreach (var o in owners) {
-                if (unchecked((long)GlobalObjectId.GetGlobalObjectIdSlow(o).targetObjectId).ToString() == anchor) owner = o;
-            }
-            if (status == "ok" && owner == null) status = "owner-not-found";
-            else if (owner != null) {
-                graph = (NodeCanvas.Framework.Graph)ScriptableObject.CreateInstance(owner.graphType);
-                temporary = true;
-                if (!graph.Deserialize(owner.boundGraphSerialization, owner.boundGraphObjectReferences, true)) status = "deserialize-failed";
-            }
+        status = LoadSnapshot(target, p => AssetDatabase.ImportAsset(p, ImportAssetOptions.ForceUpdate),
+            out graph, out asset, out var dirty, out different, out var detail);
+        if (detail != null) reportIssue("error", "refs", detail, status);
+        if (dirty && (different || (resave && anchor == ""))) {
+            reportIssue("error", "-", "Unity holds unsaved graph data. Review the open graph before saving or reloading it. Verification used the file on disk.", "editor-dirty");
         }
         if (graph != null && status == "ok") {
+            var changedTasks = new List<Tuple<NodeCanvas.Framework.Task, string, Dictionary<string, string>>>();
+            foreach (var task in graph.GetAllTasksOfType<NodeCanvas.Framework.Task>()) {
+                var wrapper = task as NodeCanvas.Framework.IReflectedWrapper;
+                var info = wrapper != null ? wrapper.GetSerializedInfo() : null;
+                var changed = info != null ? info.GetType().GetMethod("HasChanged") : null;
+                if (changed == null || !(bool)changed.Invoke(info, null)) continue;
+                var resolved = info.AsMemberInfo();
+                if (resolved == null) continue;
+                var method = resolved as System.Reflection.MethodInfo;
+                var resolvedSignature = resolved.DeclaringType.FullName + "." + resolved.Name;
+                if (method != null) {
+                    var generic = method.IsGenericMethod
+                        ? "<" + string.Join(", ", method.GetGenericArguments().Select(arg => arg.FullName)) + ">"
+                        : "";
+                    resolvedSignature += generic + "(" +
+                        string.Join(", ", method.GetParameters().Select(param => param.ParameterType.FullName)) +
+                        ") -> " + method.ReturnType.FullName;
+                }
+                changedTasks.Add(Tuple.Create(task, SavedSignature(info) + " => " + resolvedSignature, BoundSlots(task)));
+            }
+            graph.Validate();
+            foreach (var change in changedTasks) {
+                var current = BoundSlots(change.Item1);
+                var at = TaskLocation(graph, change.Item1);
+                var lost = change.Item3.Where(slot => !current.ContainsKey(slot.Key)).ToArray();
+                if (lost.Length == 0) {
+                    issue("warning", at, "binding resolved by name to another overload (" + change.Item2 + ")");
+                }
+                foreach (var slot in lost) {
+                    reportIssue("error", at, slot.Key + " lost $" + slot.Value + " during validation (" + change.Item2 + ")", "lost-binding");
+                }
+            }
             var nodes = graph.allNodes;
             for (var i = 0; i < nodes.Count; i++) {
                 var n = nodes[i];
@@ -94,20 +154,39 @@ foreach (var t in targets) {
             }
             foreach (var task in graph.GetAllTasksOfType<NodeCanvas.Framework.Task>()) {
                 if (task is ParadoxNotion.Serialization.IMissingRecoverable) issue("error", "task", "missing task type " + ((ParadoxNotion.Serialization.IMissingRecoverable)task).missingType);
-                var rw = task as NodeCanvas.Framework.IReflectedWrapper;
-                var info = rw != null ? rw.GetSerializedInfo() : null;
-                var changed = info != null ? info.GetType().GetMethod("HasChanged") : null;
-                if (changed != null && (bool)changed.Invoke(info, null) && info.AsMemberInfo() != null)
-                    issue("warning", "task", "binding " + info.AsString() + " resolved by name to another overload");
             }
             var vars = graph.blackboard != null ? graph.blackboard.variables : null;
             if (vars != null) foreach (var kv in vars) {
                 if (kv.Value is ParadoxNotion.Serialization.IMissingRecoverable) issue("error", "bb", "$" + kv.Key + ": missing variable type " + ((ParadoxNotion.Serialization.IMissingRecoverable)kv.Value).missingType);
             }
-            if (resave && !temporary) {
-                EditorUtility.SetDirty(graph);
-                saved = graph.SelfSerialize();
-                AssetDatabase.SaveAssetIfDirty(graph);
+            if (resave && anchor == "") {
+                bool loggedErrors;
+                lock (logs) { loggedErrors = consoleError; }
+                var sameCounts = nodes.Count == expectedNodes[target] && (vars != null ? vars.Count : 0) == expectedVariables[target];
+                var sameStart = nodes.Count == 0 || graph.primeNode == nodes[0];
+                if (!canResave[target] || validationError || loggedErrors || !sameCounts || !sameStart) {
+                    issue("warning", "-", "resave skipped because the graph failed verification");
+                } else if (EditorApplication.isPlayingOrWillChangePlaymode) {
+                    reportIssue("error", "-", "leave Play Mode before saving graphs", "play-mode");
+                } else if (!SameFile(path, fileHashes[target])) {
+                    reportIssue("error", "-", "resave skipped because the file changed while waiting for Unity", "file-changed");
+                } else if (different || asset.GetSerializedJsonData() != DecodeSnapshot(snapshots[target]) || EditorUtility.IsDirty(asset)) {
+                    issue("warning", "-", "resave skipped because Unity's serialized graph differs from the captured file");
+                } else if (!asset.SelfDeserialize()) {
+                    status = "deserialize-failed";
+                } else {
+                    asset.Validate();
+                    if (asset.SelfSerialize()) {
+                        EditorUtility.SetDirty(asset);
+                        if (!SameFile(path, fileHashes[target])) {
+                            reportIssue("error", "-", "file changed during serialization. Review the unsaved graph in the Editor.", "file-changed");
+                        } else {
+                            AssetDatabase.SaveAssetIfDirty(asset);
+                            saved = !EditorUtility.IsDirty(asset);
+                            if (!saved) reportIssue("error", "-", "Unity could not save the graph. The asset still has unsaved edits.", "save-failed");
+                        }
+                    }
+                }
             }
         }
     } catch (Exception e) {
@@ -119,7 +198,7 @@ foreach (var t in targets) {
     }
     var sb = new System.Text.StringBuilder();
     sb.Append("{\"path\":").Append(q(path)).Append(",\"anchor\":").Append(q(anchor)).Append(",\"status\":").Append(q(status));
-    if (graph != null && status != "deserialize-failed") {
+    if (graph != null && status == "ok") {
         var prime = graph.primeNode;
         sb.Append(",\"type\":").Append(q(graph.GetType().FullName));
         sb.Append(",\"nodes\":").Append(graph.allNodes.Count);
@@ -131,6 +210,6 @@ foreach (var t in targets) {
     sb.Append(",\"issues\":[").Append(string.Join(",", issues)).Append("]");
     lock (logs) { sb.Append(",\"console\":[").Append(string.Join(",", logs)).Append("]}"); }
     results.Add(sb.ToString());
-    if (temporary && graph != null) UnityEngine.Object.DestroyImmediate(graph);
+    if (graph != null) UnityEngine.Object.DestroyImmediate(graph);
 }
 return "{\"nodecanvas_cli_verify\":1,\"unity\":" + q(Application.unityVersion) + ",\"windows\":[" + string.Join(",", openWindows.Select(q)) + "],\"graphs\":[" + string.Join(",", results) + "]}";

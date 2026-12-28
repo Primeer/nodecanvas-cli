@@ -1,3 +1,4 @@
+import json
 import os
 
 from conftest import SNAPSHOTS
@@ -115,6 +116,20 @@ def test_types_and_members(ncg):
     assert "method void MoveTo(Unit, Vector3)" in out
     assert "prop   bool IsDead" in out
     assert "Secret" not in out
+
+
+def test_members_json_preserves_overloads_and_visibility(ncg):
+    code, out, err = ncg("members", "Bot", "--json")
+    assert code == 0, err
+    rows = json.loads(out)
+    assert {row["declaring_type"] for row in rows} == {"Demo.Game.Bot"}
+    assert {"declaring_type": "Demo.Game.Bot", "kind": "property", "type": "bool", "name": "IsDead"} in rows
+    assert [r["parameters"] for r in rows if r["name"] == "MoveTo"] == [["Vector3"], ["Unit", "Vector3"]]
+    assert "Secret" not in out
+    private = json.loads(ncg("members", "Bot", "secret", "--all", "--json")[1])
+    assert len(private) == 1 and "private" in private[0]["modifiers"]
+    code, out, err = ncg("members", "UnknownType", "--json")
+    assert code and not out and "not found" in err
 
 
 def test_kind_disambiguates(ncg, project):

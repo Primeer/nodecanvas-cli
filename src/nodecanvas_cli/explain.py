@@ -7,9 +7,11 @@ import json
 from collections import Counter
 from typing import Dict, List, Optional, Tuple
 
-from .lint import NESTED_KEYS
-from .model import Graph, walk
+from . import fsjson
+from .model import Graph, tree_depths, walk
 from .schema import simple_name
+from .serialized import NESTED_KEYS, NODE_UID, TARGET_VARIABLE_ID, is_connection, jump_target, source_id, target_id
+from .typedwalk import used_variables
 
 MAX_PATHS = 50
 LABEL_WIDTH = 56
@@ -27,30 +29,35 @@ class BTExplainer:
         self.siblings = siblings
 
     def f(self, node: dict, name: str) -> str:
-        t = node.get("$type", "")
+        t = fsjson.type_name(node)
         return self.r.field(node, name, self.ws.schema.fields(t), self.ws.schema.find(t))
 
     def paths(self, target: dict) -> List[List[Tuple[dict, Optional[dict]]]]:
         """Root → target paths as ``[(node, connection into the next node)]`` (the target's entry has ``None``)."""
-        found: List[List[dict]] = []
-        root = self.g.prime
-
-        def back(node, suffix, seen):
-            if len(found) >= MAX_PATHS:
-                return
-            chain = [node] + suffix
-            if node is root:
-                found.append(chain)
-                return
-            for c in self.g.inc.get(self.g.nid(node), []):
-                parent = self.g.by_id.get(c["_sourceNode"]["$ref"])
-                if parent is not None and id(parent) not in seen:
-                    back(parent, chain, seen | {id(parent)})
-
-        back(target, [], {id(target)})
-        return [
-            [(n, self.g.connection(n, p[i + 1]) if i + 1 < len(p) else None) for i, n in enumerate(p)] for p in found
-        ]
+        reachable = set(self.g.reachable())
+        if self.g.nid(target) not in reachable:
+            return []
+        found: List[List[Tuple[dict, Optional[dict]]]] = []
+        path: List[Tuple[dict, Optional[dict]]] = [(target, None)]
+        seen = {id(target)}
+        incoming = [iter(self.g.inc[self.g.nid(target)])]
+        while path and len(found) < MAX_PATHS:
+            node = path[-1][0]
+            at_root = node is self.g.prime
+            edge = None if at_root else next(incoming[-1], None)
+            if edge is None:
+                if at_root:
+                    found.append(list(reversed(path)))
+                path.pop()
+                seen.remove(id(node))
+                incoming.pop()
+            elif source_id(edge) in reachable:
+                parent = self.g.by_id[source_id(edge)]
+                if id(parent) not in seen:
+                    seen.add(id(parent))
+                    path.append((parent, edge))
+                    incoming.append(iter(self.g.inc[source_id(edge)]))
+        return found
 
     def label(self, node: dict) -> str:
         return f"#{self.g.nid(node)} {self.r.node_label(node)}"
@@ -60,7 +67,7 @@ class BTExplainer:
         g = self.g
         kids = g.children(parent)
         idx = next((i for i, k in enumerate(kids) if k is child), 0)
-        t = simple_name(parent.get("$type", ""))
+        t = simple_name(fsjson.type_name(parent))
         earlier = ", ".join(f"#{g.nid(k)}" for k in kids[:idx])
         off = "connection disabled: never runs; " if conn is not None and conn.get("_isDisabled") else ""
         dyn = " (dynamic: re-evaluated every tick)" if self.f(parent, "dynamic") == "true" else ""
@@ -140,61 +147,84 @@ class BTExplainer:
             return off + f"only if no other Guard holds {self.f(parent, 'token')}"
         if t == "Merge":
             return off + "joins several branches"
-        role = self.ws.schema.role(parent.get("$type", ""))
+        role = self.ws.schema.role(fsjson.type_name(parent))
         if role == "decorator":
             return off + "decorated"
         return off + (f"child {idx + 1} of {len(kids)}" if len(kids) > 1 else "only child")
 
-    def gate(self, node: dict, depth: int, seen: frozenset = frozenset()) -> Tuple[str, bool]:
-        """What ``node`` checks, statically: ``(text, pure)``; ``pure`` means it only evaluates conditions, so its
-        result is fully described by ``text`` (otherwise it also depends on actions/time)."""
+    def gate(self, node: dict, depth: int) -> Tuple[str, bool]:
+        """Summarize earlier siblings without recursing down long chains or expanding shared paths twice."""
+        summaries: Dict[Tuple[int, int], Tuple[str, bool]] = {}
+        active = set()
+        stack: list = [(self, node, depth, None)]
+        while stack:
+            owner, current, remaining, children = stack.pop()
+            key = id(current), remaining
+            if key in summaries:
+                continue
+            if children is None:
+                children = owner._gate_children(current, remaining)
+                active.add(id(current))
+                stack.append((owner, current, remaining, children))
+                for explainer, child, level in reversed(children):
+                    if id(child) not in active:
+                        stack.append((explainer, child, level, None))
+            else:
+                active.remove(id(current))
+                parts = [
+                    summaries.get((id(child), level), (f"#{explainer.g.nid(child)} (loop)", False))
+                    for explainer, child, level in children
+                ]
+                text, pure = owner._gate_result(current, parts)
+                summaries[key] = _clip(text), pure
+        return summaries[id(node), depth]
+
+    def _gate_children(self, node: dict, depth: int) -> List[Tuple[BTExplainer, dict, int]]:
+        t = simple_name(fsjson.type_name(node))
+        if t in ("Sequencer", "Selector") and self.f(node, "random") != "true":
+            return [(self, k, depth) for k in self.g.children(node)]
+        if t in ("Inverter", "ConditionalEvaluator"):
+            return [(self, k, depth) for k in self.g.children(node)[:1]]
+        ref = self.g.subgraph_ref(node)
+        sub = self.ws.ref_graph(ref) if ref is not None and depth > 0 else None
+        if sub is not None and sub.kind == "bt" and sub.prime is not None:
+            return [(BTExplainer(self.ws, sub, self.siblings), sub.prime, depth - 1)]
+        return []
+
+    def _gate_result(self, node: dict, parts: List[Tuple[str, bool]]) -> Tuple[str, bool]:
+        """An impure result also depends on actions or time, so later conditions cannot decide it alone."""
         g = self.g
-        if id(node) in seen:
-            return f"#{g.nid(node)} (loop)", False
-        seen = seen | {id(node)}
-        t = simple_name(node.get("$type", ""))
-        kids = g.children(node)
+        t = simple_name(fsjson.type_name(node))
         cond = node.get("_condition")
         if t == "ConditionNode":
             return self.r.task(cond), True
-        if t == "Sequencer" and kids and self.f(node, "random") != "true":
-            parts: List[str] = []
-            pure = True
-            for i, k in enumerate(kids):
-                text, pure = self.gate(k, depth, seen)
-                parts.append(text)
+        if t == "Sequencer" and parts:
+            steps = []
+            for i, (text, pure) in enumerate(parts):
+                steps.append(text)
                 if not pure:
-                    # an action decides the rest at run time: summarise what follows instead of guessing
-                    rest = kids[i + 1 :]
+                    rest = g.children(node)[i + 1 :]
                     if rest:
                         ids = ", ".join(f"#{g.nid(x)}" for x in rest)
-                        parts.append(f"then {len(rest)} more step{'s' if len(rest) > 1 else ''} ({ids})")
+                        steps.append(f"then {len(rest)} more step{'s' if len(rest) > 1 else ''} ({ids})")
                     break
-            return (parts[0] if len(parts) == 1 else "all of: " + "; ".join(parts)), pure
-        if t == "Selector" and kids and self.f(node, "random") != "true":
-            gates = [self.gate(k, depth, seen) for k in kids]
-            if len(gates) == 1:
-                return gates[0]
-            return "any of: " + " | ".join(f"({x})" if ";" in x else x for x, _ in gates), all(p for _, p in gates)
-        if t == "Inverter" and kids:
-            text, pure = self.gate(kids[0], depth, seen)
-            return f"not ({text})", pure
-        if t == "ConditionalEvaluator" and kids:
-            text, pure = self.gate(kids[0], depth, seen)
-            return f"{self.r.task(cond)} and {text}", pure
-        if t in ("Succeed", "Fail") and kids:
+            return (steps[0] if len(steps) == 1 else "all of: " + "; ".join(steps)), pure
+        if t == "Selector" and parts:
+            if len(parts) == 1:
+                return parts[0]
+            return "any of: " + " | ".join(f"({x})" if ";" in x else x for x, _ in parts), all(p for _, p in parts)
+        if t == "Inverter" and parts:
+            return f"not ({parts[0][0]})", parts[0][1]
+        if t == "ConditionalEvaluator" and parts:
+            return f"{self.r.task(cond)} and {parts[0][0]}", parts[0][1]
+        if t in ("Succeed", "Fail") and (kids := g.children(node)):
             return f"always {'succeeds' if t == 'Succeed' else 'fails'} (after #{g.nid(kids[0])})", True
-        for k in NESTED_KEYS:
-            p = node.get(k)
-            if isinstance(p, dict) and "_value" in p:
-                ref = g.ref(p["_value"])  # the owning graph's references
-                sub = self.ws.ref_graph(ref) if ref is not None else None
-                if sub is None or sub.kind != "bt" or sub.prime is None:
-                    break
-                if depth <= 0:
-                    return f"result of SubTree {sub.name} (raise --siblings-depth to open)", False
-                text, pure = BTExplainer(self.ws, sub, self.siblings).gate(sub.prime, depth - 1)
-                return f"{sub.name}: {text}", pure
+        ref = g.subgraph_ref(node)
+        sub = self.ws.ref_graph(ref) if ref is not None else None
+        if sub is not None and sub.kind == "bt" and sub.prime is not None:
+            if not parts:
+                return f"result of SubTree {sub.name} (raise --siblings-depth to open)", False
+            return f"{sub.name}: {parts[0][0]}", parts[0][1]
         return f"result of #{g.nid(node)} {self.r.node_label(node)}", False
 
     def sibling_lines(self, parent: dict, child: dict) -> List[str]:
@@ -202,7 +232,7 @@ class BTExplainer:
         they must succeed)."""
         if not self.siblings:
             return []
-        t = simple_name(parent.get("$type", ""))
+        t = simple_name(fsjson.type_name(parent))
         if t not in ("Selector", "Sequencer") or self.f(parent, "random") == "true":
             return []
         kids = self.g.children(parent)
@@ -268,15 +298,17 @@ def fsm_why(ws, g: Graph, target: dict, siblings: int = 0) -> List[str]:
     lines = []
     if target is g.prime:
         lines.append("start state: entered when the FSM starts")
+    elif simple_name(fsjson.type_name(target)) == "AnyState":
+        return ["transitions are checked from any active state"]
     for c in g.inc.get(nid, []):
-        src = g.by_id.get(c["_sourceNode"]["$ref"])
+        src = g.by_id.get(source_id(c))
         if src is None:
             continue
         outs = g.out.get(g.nid(src), [])
-        idx = outs.index(c)
+        idx = g.child_index(c)
         cond = r.task(c.get("_condition")) if c.get("_condition") else "(always)"
-        anyst = simple_name(src.get("$type", "")) == "AnyState"
-        who = f"#{g.nid(src)} {src.get('_name') or simple_name(src.get('$type', ''))}"
+        anyst = simple_name(fsjson.type_name(src)) == "AnyState"
+        who = f"#{g.nid(src)} {src.get('_name') or simple_name(src.get(fsjson.TYPE, ''))}"
         text = f"  {'from any state via ' if anyst else 'from '}{who} --[{cond}]-->"
         notes = []
         if c.get("_isDisabled"):
@@ -284,7 +316,7 @@ def fsm_why(ws, g: Graph, target: dict, siblings: int = 0) -> List[str]:
         if idx:
             notes.append(
                 "after "
-                + ", ".join(f"#{o['_targetNode']['$ref']}" for o in outs[:idx])
+                + ", ".join(f"#{target_id(o)}" for o in outs[:idx])
                 + " transitions did not fire (checked in order)"
             )
         lines.append(text + (f"  ({'; '.join(notes)})" if notes else ""))
@@ -292,7 +324,7 @@ def fsm_why(ws, g: Graph, target: dict, siblings: int = 0) -> List[str]:
             for o in outs[:idx]:
                 ocond = r.task(o.get("_condition")) if o.get("_condition") else "(always)"
                 off = " [off]" if o.get("_isDisabled") else ""
-                lines.append(f"      --[{ocond}]--> #{o['_targetNode']['$ref']}{off} did not fire")
+                lines.append(f"      --[{ocond}]--> #{target_id(o)}{off} did not fire")
     if len(lines) == (1 if target is g.prime else 0):
         lines.append("  no transitions lead here" + ("" if target is g.prime else " — the state is never entered"))
     return lines
@@ -305,11 +337,11 @@ def dt_why(ws, g: Graph, target: dict) -> List[str]:
     if target is g.prime:
         lines.append("  start of the dialogue")
     for c in g.inc.get(nid, []):
-        src = g.by_id.get(c["_sourceNode"]["$ref"])
+        src = g.by_id.get(source_id(c))
         if src is None:
             continue
-        t = simple_name(src.get("$type", ""))
-        idx = g.out.get(g.nid(src), []).index(c)
+        t = simple_name(fsjson.type_name(src))
+        idx = g.child_index(c)
         off = " (disabled)" if c.get("_isDisabled") else ""
         if t == "MultipleChoiceNode":
             choices = src.get("availableChoices") or []
@@ -326,13 +358,9 @@ def dt_why(ws, g: Graph, target: dict) -> List[str]:
             lines.append(f"  #{g.nid(src)} " + (f"if {r.task(conds[idx])}" if idx < len(conds) else "else") + off)
         else:
             lines.append(f"  after #{g.nid(src)} {r.node_label(src)}{off}")
-    uid = target.get("_UID")
+    uid = target.get(NODE_UID)
     for n in g.nodes:
-        if (
-            uid
-            and simple_name(n.get("$type", "")) == "Jumper"
-            and (n.get("_sourceNodeUID") or {}).get("_targetNodeUID") == uid
-        ):
+        if uid and simple_name(fsjson.type_name(n)) == "Jumper" and jump_target(n) == uid:
             lines.append(f"  jump from #{g.nid(n)}")
     if not lines:
         lines.append("  nothing leads here — the node is never reached")
@@ -344,18 +372,9 @@ def dt_why(ws, g: Graph, target: dict) -> List[str]:
 
 def subtree_users(ws, g: Graph) -> List[Tuple[Graph, dict]]:
     """``(parent graph, node)`` for every node that nests ``g``."""
-    out = []
     if g.loaded.slot.bound:
-        return out
-    for pg in ws.all_graphs():
-        for n in pg.nodes:
-            for k in NESTED_KEYS:
-                p = n.get(k)
-                if isinstance(p, dict) and "_value" in p:
-                    ref = pg.ref(p["_value"])
-                    if ref is not None and ws.ref_path(ref) == g.loaded.slot.path:
-                        out.append((pg, n))
-    return out
+        return []
+    return [(link.parent, link.node) for link in ws.subgraph_links() if link.path == g.loaded.slot.path]
 
 
 def why_lines(ws, g: Graph, node: dict, expand: int = 0, siblings: int = 0) -> List[str]:
@@ -413,18 +432,16 @@ def _member_hits(owner: dict, query: str) -> bool:
 
 
 def _var_hits(g: Graph, owner: dict, name: str, reads: bool) -> bool:
-    from .assets import used_variables
-
-    if "_sourceNode" in owner:  # FSM transition conditions only read
+    if is_connection(owner):  # FSM transition conditions only read
         if not reads:
             return False
-        return any(d.get("_name") == name for _, d in walk(owner) if "_targetVariableID" in d)
+        return any(d.get("_name") == name for _, d in walk(owner) if TARGET_VARIABLE_ID in d)
     for vid, mode in used_variables(g, [owner]).items():
         v = g.var_by_id(vid)
         if v is not None and v.get("_name") == name and ("w" in mode or reads):
             return True
     if reads:
-        return any(d.get("_name") == name for _, d in walk(owner) if "_targetVariableID" in d)
+        return any(d.get("_name") == name for _, d in walk(owner) if TARGET_VARIABLE_ID in d)
     return False
 
 
@@ -444,8 +461,8 @@ def cmd_paths(ws, a) -> int:
         print(f"== {g.loaded.slot.address}")
         for owner in hits:
             found += 1
-            if "_sourceNode" in owner:
-                src = g.by_id.get(owner["_sourceNode"]["$ref"])
+            if is_connection(owner):
+                src = g.by_id.get(source_id(owner))
                 print(f"-- transition {g.owner_label(owner)} --[{r.task(owner.get('_condition'))}]-->")
                 if src is not None:
                     print(f"   in state #{g.nid(src)} {r.node_label(src)}, entered:")
@@ -465,7 +482,7 @@ def cmd_paths(ws, a) -> int:
 
 
 def _role(ws, node: dict) -> str:
-    t = node.get("$type", "")
+    t = fsjson.type_name(node)
     s = simple_name(t)
     if s in ("ActionNode", "ActionState"):
         return "action"
@@ -480,20 +497,10 @@ def _role(ws, node: dict) -> str:
 
 
 def _depth(g: Graph) -> int:
-    best = 0
-    stack = [(g.prime, 1, frozenset())] if g.prime else []
-    while stack:
-        n, d, seen = stack.pop()
-        best = max(best, d)
-        for k in g.children(n):
-            if id(k) not in seen:
-                stack.append((k, d + 1, seen | {id(n)}))
-    return best
+    return 1 + max(tree_depths(g, g.prime).values()) if g.prime is not None else 0
 
 
 def graph_stats(ws, g: Graph) -> dict:
-    from .assets import used_variables
-
     members: Counter = Counter()
     for owner in list(g.nodes) + list(g.connections):
         for _, d in walk(owner):
@@ -506,15 +513,8 @@ def graph_stats(ws, g: Graph) -> dict:
         for vid, mode in used_variables(g, [n]).items():
             if "w" in mode:
                 v = g.var_by_id(vid)
-                writes["$" + (v.get("_name") if v else vid[:8])] += 1
-    subs = []
-    for n in g.nodes:
-        for k in NESTED_KEYS:
-            p = n.get(k)
-            if isinstance(p, dict) and "_value" in p:
-                ref = g.ref(p["_value"])
-                if ref is not None and not ref.is_null:
-                    subs.append(ws.ref_display(ref))
+                writes["$" + (v.get("_name", vid[:8]) if v else vid[:8])] += 1
+    subs = [ws.ref_display(ref) for n in g.nodes if (ref := g.subgraph_ref(n)) is not None and not ref.is_null]
     return {
         "graph": g.loaded.slot.address,
         "name": g.name,

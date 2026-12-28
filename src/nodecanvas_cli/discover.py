@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+
+from .serialized import NODE_UID
 
 ROLE_GROUPS = {
     "action": {"action"},
@@ -93,7 +96,7 @@ def _print_type(ws, d, role) -> None:
 
 
 _HIDDEN_FIELDS = {
-    "_UID",
+    NODE_UID,
     "_name",
     "_tag",
     "_position",
@@ -133,25 +136,34 @@ def _field_rows(ws, d) -> list:
 
 
 def cmd_members(ws, a) -> int:
+    errors = sys.stderr if a.json else sys.stdout
     cands = ws.schema.lookup(a.type)
     if len(cands) > 1:
         cands = [c for c in cands if c.arity == 0] or cands
     if len(cands) > 1:
-        print(f"error: type {a.type!r} is ambiguous, use the full name: " + ", ".join(c.full_name for c in cands))
+        print(
+            f"error: type {a.type!r} is ambiguous, use the full name: " + ", ".join(c.full_name for c in cands),
+            file=errors,
+        )
         return 1
     if not cands:
-        print(f"error: type {a.type!r} not found in project sources")
+        print(f"error: type {a.type!r} not found in project sources", file=errors)
         return 1
     decl = cands[0]
     q = (a.query or "").lower()
-    print(f"{decl.full_name}" + (f" : {', '.join(decl.bases)}" if decl.bases else ""))
+    if not a.json:
+        print(f"{decl.full_name}" + (f" : {', '.join(decl.bases)}" if decl.bases else ""))
+    rows = []
     seen = set()
     for c in ws.schema.chain(decl):
         for name, typ in c.properties.items():
             if (q and q not in name.lower()) or name in seen:
                 continue
             seen.add(name)
-            print(f"  prop   {typ} {name}" + (f"   [{c.name}]" if c is not decl else ""))
+            if a.json:
+                rows.append({"declaring_type": c.full_name, "kind": "property", "type": typ, "name": name})
+            else:
+                print(f"  prop   {typ} {name}" + (f"   [{c.name}]" if c is not decl else ""))
         for name, sigs in c.methods.items():
             if q and q not in name.lower():
                 continue
@@ -162,11 +174,25 @@ def cmd_members(ws, a) -> int:
                 if key in seen:
                     continue
                 seen.add(key)
+                if a.json:
+                    rows.append(
+                        {
+                            "declaring_type": c.full_name,
+                            "kind": "method",
+                            "type": s["ret"],
+                            "name": name,
+                            "parameters": s["params"],
+                            "modifiers": s.get("mods", []),
+                        }
+                    )
+                    continue
                 static = "static " if "static" in s.get("mods", []) else ""
                 print(
                     f"  method {static}{s['ret']} {name}({', '.join(s['params'])})"
                     + (f"   [{c.name}]" if c is not decl else "")
                 )
+    if a.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
     return 0
 
 
@@ -182,4 +208,5 @@ def register(sub) -> None:
     s.add_argument("type")
     s.add_argument("query", nargs="?")
     s.add_argument("--all", action="store_true", help="include non-public methods")
+    s.add_argument("--json", action="store_true", help="print properties and overload signatures as JSON")
     s.set_defaults(func=cmd_members)

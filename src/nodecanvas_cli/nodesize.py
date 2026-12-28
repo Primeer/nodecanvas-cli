@@ -17,9 +17,11 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
+from . import fsjson
 from .model import Graph
 from .render import OPERATION, Renderer
 from .schema import simple_name
+from .serialized import SUBGRAPH_FIELDS, SUBGRAPH_NODES, TARGET_VARIABLE_ID, TASK_FIELDS, declared_task
 
 Size = Tuple[float, float]
 MIN_SIZE: Size = (80.0, 20.0)  # Node.MIN_SIZE
@@ -124,26 +126,6 @@ TASK_NODES = {
     "OnFSMExit": "No Actions",
     "OnFSMUpdate": "No Actions",
 }
-TASK_FIELDS = ("_condition", "_action", "_conditionList", "_actionList")
-SUBGRAPH_FIELDS = {
-    "_subTree": "BehaviourTree",
-    "_nestedBT": "BehaviourTree",
-    "_nestedFSM": "FSM",
-    "_subFSM": "FSM",
-    "_nestedDLG": "DialogueTree",
-    "_subDialogue": "DialogueTree",
-}
-SUBGRAPH_NODES = {
-    "SubTree": "_subTree",
-    "NestedBTState": "_nestedBT",
-    "ConcurrentSubTree": "_subTree",
-    "NestedFSM": "_nestedFSM",
-    "NestedFSMState": "_nestedFSM",
-    "ConcurrentSubFSM": "_subFSM",
-    "NestedDT": "_nestedDLG",
-    "NestedDTState": "_nestedDLG",
-    "SubDialogueTree": "_subDialogue",
-}
 PARALLEL_POLICY = ("First Failure", "First Success", "First Success Or Failure")
 MONITOR_MODE = ("Failure", "Success", "Running", "Resting", "Any")
 TERMINATION = (None, "FirstSuccess", "FirstFailure")
@@ -162,15 +144,15 @@ class NodeSizer:
     # ------------------------------------------------------------------ task text
 
     def _value(self, task: dict, field: str, t: str) -> str:
-        return bold(_unity_value(self.r._f(task, field, t), t))
+        return bold(_unity_value(self.r.field_value(task, field, t), t))
 
     def _param(self, p, ftype: Optional[str] = None) -> str:
         return bold(_unity_value(self.r.param(p, ftype) if isinstance(p, dict) else self.r.literal(p)))
 
     def _agent(self, task: dict) -> str:
         oa = task.get("overrideAgent")
-        if isinstance(oa, dict) and (oa.get("_name") or oa.get("_targetVariableID")):
-            return bold(self.r.var(oa.get("_name"), oa.get("_targetVariableID")).rstrip("!"))
+        if isinstance(oa, dict) and (oa.get("_name") or oa.get(TARGET_VARIABLE_ID)):
+            return bold(self.r.var(oa.get("_name"), oa.get(TARGET_VARIABLE_ID)).rstrip("!"))
         return bold("Self") if not isinstance(oa, dict) else self._param(oa)
 
     @staticmethod
@@ -188,7 +170,7 @@ class NodeSizer:
         return ", ".join(out)
 
     def _check_value(self, task: dict, t: str) -> str:
-        op = self.r._cmp(task, "comparison", t)
+        op = self.r.comparison(task, "comparison", t)
         cv = task.get("checkValue")
         return f" {op} " + (self._param(cv) if isinstance(cv, dict) else bold("NULL"))
 
@@ -206,12 +188,12 @@ class NodeSizer:
         if name == "GetProperty_Multiplatform":
             return f"{self._param(task.get('returnValue') or {})} = {self._agent(task)}.{self._member(task)}"
         if name == "SetBoolean":
-            mode = self.r._f(task, "setTo", t)
+            mode = self.r.field_value(task, "setTo", t)
             target = v("boolVariable")
             return f"Toggle {target}" if mode == "Toggle" else f"Set {target} to {mode.capitalize()}"
         if name in ("SetFloat", "SetInt", "SetVector3"):
-            key = "Operation" if ("Operation" in task or "Operation" in self.r._fields(t)) else "operation"
-            op = OPERATION.get(self.r._f(task, key, t), "=")
+            key = "Operation" if ("Operation" in task or "Operation" in self.r.fields(t)) else "operation"
+            op = OPERATION.get(self.r.field_value(task, key, t), "=")
             per = " Per Second" if task.get("perSecond") else ""
             return f"{v('valueA')}  {op}  {v('valueB')}{per}"
         if name in ("SetFloatRandom", "SetIntRandom"):
@@ -222,7 +204,7 @@ class NodeSizer:
         if name in ("CheckBoolean", "CheckVariable", "CheckString", "CheckVector3"):
             return f"{v('valueA')} == {v('valueB')}"
         if name in ("CheckFloat", "CheckInt"):
-            return f"{v('valueA')} {self.r._cmp(task, 'checkType', t)} {v('valueB')}"
+            return f"{v('valueA')} {self.r.comparison(task, 'checkType', t)} {v('valueB')}"
         if name == "CheckNull":
             return f"{v('variable')} == null"
         if name == "Wait":
@@ -243,19 +225,21 @@ class NodeSizer:
         """``Task.summaryInfo`` of a serialized task."""
         if not isinstance(task, dict):
             return "No Task"
-        t = task.get("$type", "?")
+        t = fsjson.type_name(task, "?")
         name = simple_name(t)
         if name == "ActionList":
             items = [a for a in task.get("actions") or [] if isinstance(a, dict) and not a.get("_isDisabled")]
             if not items:
                 return "No Actions"
-            head = [bold("(In Sequence)")] if len(task.get("actions") or []) > 1 else []
+            mode = "In Parallel" if task.get("executionMode") == 1 else "In Sequence"
+            head = [bold(f"({mode})")] if len(task.get("actions") or []) > 1 else []
             return "\n".join(head + ["▪" + self.summary(a) for a in items])
         if name == "ConditionList":
             items = [c for c in task.get("conditions") or [] if isinstance(c, dict) and not c.get("_isDisabled")]
             if not items:
                 return "If No Conditions"
-            head = [bold("(ALL True)")] if len(task.get("conditions") or []) > 1 else []
+            mode = "ANY True" if task.get("checkMode") == 1 else "ALL True"
+            head = [bold(f"({mode})")] if len(task.get("conditions") or []) > 1 else []
             return "If " + "\n".join(head + ["▪" + self.summary(c, True) for c in items])
         try:
             info = self._info(task, t)
@@ -282,7 +266,7 @@ class NodeSizer:
         m = self.m
         text = node.get("_name")
         if not text:
-            decl = self.r._decl(node.get("$type", ""))
+            decl = self.r.declaration(fsjson.type_name(node))
             text = (decl.attr_str("Name") if decl is not None else None) or split_camel(name)
         if self.g.kind == "dt":
             text = (node.get("_actorName") or "SELF").upper()
@@ -294,7 +278,7 @@ class NodeSizer:
         """The fixed labels of ``OnNodeGUI``; a label depending on play mode is left out."""
         out: List[Size] = []
         flag = lambda *keys: any(node.get(k) for k in keys)  # noqa: E731
-        field = lambda k: _unity_value(self.r._f(node, k, node.get("$type", "")))  # noqa: E731
+        field = lambda k: _unity_value(self.r.field_value(node, k, fsjson.type_name(node)))  # noqa: E731
         if name in ("Cooldown", "Timeout", "Filter"):
             out.append((0.0, self.m.spacer_height))
         elif name == "Setter":
@@ -333,7 +317,7 @@ class NodeSizer:
                 out.append(self._label(bold("DYNAMIC")))
             out.append(self._label("Current = 0"))
         elif name == "ActionState":
-            if flag("repeatStateActions"):
+            if flag("_repeatStateActions", "repeatStateActions"):
                 out.append(self._label(bold("[REPEAT]")))
         elif name == "AnyState":
             if flag("dontRetriggerStates"):
@@ -378,7 +362,7 @@ class NodeSizer:
 
     def size(self, node: dict) -> Size:
         m, kind = self.m, self.g.kind
-        name = simple_name(node.get("$type", ""))
+        name = simple_name(fsjson.type_name(node))
         blocks: List[Size] = []
         if kind != "bt":
             blocks.append(self._title(node, name))
@@ -387,7 +371,8 @@ class NodeSizer:
         blocks.extend(self._gui_labels(node, name))
         tasks = [k for k in TASK_FIELDS if isinstance(node.get(k), dict)]
         for k in tasks:
-            blocks.append(self._box(self.summary(node[k], k in ("_condition", "_conditionList"))))
+            declared = TASK_FIELDS[k]
+            blocks.append(self._box(self.summary(declared_task(node[k], declared), declared.startswith("Condition"))))
         if not tasks and name in TASK_NODES:
             blocks.append(self._box(TASK_NODES[name]))
         sub = self._subgraph(node, name)

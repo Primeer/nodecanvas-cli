@@ -16,38 +16,63 @@ Spec conventions (all optional sugar; raw FullSerializer JSON is always accepted
 
 from __future__ import annotations
 
+import math
 import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+from .container import ObjectRef
 from .csharp import ClassDecl, FieldDecl
-from .model import NESTED_KEYS, Graph
-from .render import UNITY_OBJECT_BASES, _bb_inner
+from .errors import NodeCanvasCliError
+from .model import Graph
+from .owners import find_external_var
 from .schema import simple_name, variable_value_type
+from .serialized import (
+    KIND_NAMESPACES,
+    NESTED_KEYS,
+    SUBGRAPH_FIELDS,
+    VECTOR_COMPONENTS,
+    bb_inner,
+    declared_task,
+    dict_args,
+    is_default,
+    is_unity_object,
+)
 from .typenames import ALIASES, TypeNameError
 from .typerel import Rel, is_assignable, relation
 
 COMPARE_NAMES = {"==": "EqualTo", ">": "GreaterThan", "<": "LessThan", ">=": "GreaterOrEqualTo", "<=": "LessOrEqualTo"}
-KIND_NAMESPACES = {
-    "bt": "NodeCanvas.BehaviourTrees",
-    "fsm": "NodeCanvas.StateMachines",
-    "dt": "NodeCanvas.DialogueTrees",
-}
 NODE_ROLES = {"bt": {"bt-node", "composite", "decorator"}, "fsm": {"fsm-state", "fsm-node"}, "dt": {"dt-node"}}
 TASK_ROLES = {"action", "condition", "task"}
-VECTOR_COMPONENTS = {
-    "Vector2": "xy",
-    "Vector3": "xyz",
-    "Vector4": "xyzw",
-    "Quaternion": "xyzw",
-    "Color": "rgba",
-    "Vector2Int": "xy",
-    "Vector3Int": "xyz",
-}
 
 
-class BuildError(Exception):
+class BuildError(NodeCanvasCliError):
     pass
+
+
+_INTEGER_BITS = {"sbyte": 8, "byte": 8, "short": 16, "ushort": 16, "int": 32, "uint": 32, "long": 64, "ulong": 64}
+
+
+def number(value: Any, alias: str) -> Any:
+    """Reject fractional integers, silent overflow and non-finite values from user specs."""
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        if alias in _INTEGER_BITS:
+            result = int(value)
+            signed = alias in ("sbyte", "short", "int", "long")
+            maximum = 1 << (_INTEGER_BITS[alias] - int(signed))
+            if isinstance(value, float) and value != result:
+                raise ValueError
+            if not (-maximum if signed else 0) <= result < maximum:
+                raise ValueError
+            return result
+        real = float(value)
+        if not math.isfinite(real) or (alias == "float" and abs(real) > 3.4028234663852886e38):
+            raise ValueError
+        return real
+    except (TypeError, ValueError, OverflowError) as e:
+        raise BuildError(f"expected a valid {alias}, got {value!r}") from e
 
 
 class Raw:
@@ -74,6 +99,8 @@ class Builder:
             raise BuildError(str(e)) from e
 
     def resolve_type(self, name: str, roles: Optional[set] = None) -> str:
+        if not isinstance(name, str) or not name.strip():
+            raise BuildError("expected a non-empty type name")
         name = name.strip()
         m = re.match(r"^([\w.+]+)<(.+)>$", name)
         if m:
@@ -85,6 +112,8 @@ class Builder:
             decl = self.schema.find(name)
             if decl is None:
                 raise BuildError(f"type {name!r} not found in project sources")
+            if decl.kind != "class" or decl.is_abstract or (roles and self.schema.role(decl.full_name) not in roles):
+                raise BuildError(f"{name!r} is not a concrete {'/'.join(sorted(roles or []))} type")
             return name if "[[" in name else decl.full_name
         return self._pick(name, roles, None).full_name
 
@@ -137,20 +166,13 @@ class Builder:
             if sub is None:
                 raise BuildError('"map" needs the node\'s subgraph field to point at a graph asset')
             mapped = self.mapping(sub, spec["map"])
-            items = list(node.items())
-            node.clear()
-            node.update(items)
             node["_variablesMap"] = mapped
             self.normalize(node)
         return node
 
     def _nested_graph(self, node: dict):
-        for k in NESTED_KEYS:
-            v = node.get(k)
-            if isinstance(v, dict) and "_value" in v:
-                ref = self.g.ref(v["_value"])
-                return self.ws.ref_graph(ref) if ref is not None else None
-        return None
+        ref = self.g.subgraph_ref(node)
+        return self.ws.ref_graph(ref) if ref is not None else None
 
     def task(self, spec: Any, role: Optional[str] = None) -> Optional[dict]:
         if spec is None:
@@ -160,6 +182,14 @@ class Builder:
         if isinstance(spec, dict) and "raw" in spec and len(spec) == 1:
             return spec["raw"]
         if isinstance(spec, dict) and ("call" in spec or "check" in spec or "get" in spec or "set" in spec):
+            keys = set(spec).intersection(("call", "check", "get", "set"))
+            if len(keys) != 1 or not isinstance(spec[next(iter(keys))], str):
+                raise BuildError("a reflected task requires one Type.Member string")
+            actual = "condition" if "check" in keys else "action"
+            if role in ("condition", "action") and role != actual:
+                raise BuildError(f"expected {role}, got {actual}")
+            if "args" in spec and not isinstance(spec["args"], list):
+                raise BuildError("args must be an array")
             return self.reflection_task(spec)
         if isinstance(spec, str):
             spec = {"$type": spec}
@@ -199,10 +229,7 @@ class Builder:
                         "_action",
                         "_condition",
                         "_actionList",
-                        "_subTree",
-                        "_nestedBT",
-                        "_nestedFSM",
-                        "_nestedDLG",
+                        *NESTED_KEYS,
                         "_variablesMap",
                         "_transitionEvaluation",
                     )
@@ -228,7 +255,11 @@ class Builder:
         if isinstance(v, Raw):
             return v.value
         if isinstance(v, dict):
-            return v
+            if set(v) == {"raw"}:
+                if not isinstance(v["raw"], dict):
+                    raise BuildError("a raw agent must be an object")
+                return dict(v["raw"])
+            return dict(v)
         if isinstance(v, str) and v.startswith("$"):
             var = self.var(v)
             return {
@@ -269,8 +300,6 @@ class Builder:
         name = ref[1:] if ref.startswith("$") else ref
         v = self.g.var_by_name(name)
         if v is None:
-            from .owners import find_external_var
-
             v = find_external_var(self.ws, self.g, name)
         if v is None:
             where = "on a GlobalBlackboard" if "/" in name else f"in {self.g.name} or its owners' blackboards"
@@ -283,9 +312,12 @@ class Builder:
         if isinstance(v, dict) and set(v) == {"raw"}:
             return v["raw"]
         t = re.sub(r"\s+", "", ftype or "")
-        inner = _bb_inner(t)
+        inner = bb_inner(t)
         if inner is not None or t == "BBParameter" or t.startswith("BBObjectParameter"):
             return self.bbparam(v, inner, ctx, boxed=(inner is None))
+        typed = declared_task(v, t)
+        if typed is not v:
+            return self.obj(typed["$type"], v, with_type=False)
         role = self.schema.role(self.types.full(t, ctx)) if t else None
         if role in ("action", "condition", "task") or t in ("ActionTask", "ConditionTask", "Task"):
             r = (
@@ -319,8 +351,6 @@ class Builder:
         if isinstance(v, str) and v.startswith("$"):
             name = v[1:]
             if "/" in name:
-                from .owners import find_external_var
-
                 gvar = find_external_var(self.ws, self.g, name)
                 out["_name"] = name
                 if gvar is not None and gvar.get("_id"):
@@ -335,7 +365,7 @@ class Builder:
             out["_targetVariableID"] = var["_id"]
             return out
         lit = self.literal(v, inner, ctx, boxed=boxed)
-        if not boxed and _is_default(lit):
+        if not boxed and is_default(lit):
             return out
         out["_value"] = lit
         return out
@@ -345,7 +375,6 @@ class Builder:
             return v.value
         if t is None:
             return v
-        from .spec import dict_args
 
         kv = dict_args(t)
         if kv and isinstance(v, dict):
@@ -354,17 +383,15 @@ class Builder:
                 return [{"Key": self.enum_value(enum, k), "Value": self.value(x, kv[1], ctx)} for k, x in v.items()]
         simple = t.split(".")[-1]
         full = self.types.full(t, ctx)
-        if simple in VECTOR_COMPONENTS or full.startswith("UnityEngine.") and simple in VECTOR_COMPONENTS:
+        if simple in VECTOR_COMPONENTS:
             vec = self.vector(v, simple)
             if boxed:
                 vec["$type"] = full
             return vec
         alias = {vv: k for k, vv in ALIASES.items()}.get(full, t)
-        prim = None
-        if alias in ("float", "double"):
-            prim = float(v) if not isinstance(v, bool) else float(v)
-        elif alias in ("int", "long", "short", "byte", "uint", "ulong", "ushort", "sbyte"):
-            prim = int(v)
+        prim: Any = None
+        if alias in ("float", "double") or alias in _INTEGER_BITS:
+            prim = number(v, alias)
         elif alias == "bool":
             if not isinstance(v, bool):
                 raise BuildError(f"expected bool, got {v!r}")
@@ -377,8 +404,8 @@ class Builder:
         if enum is not None and enum.kind == "enum":
             val = self.enum_value(enum, v)
             return {"$content": val, "$type": full} if boxed else val
-        if self._is_unity_object(full, ctx):
-            return self.object_ref(v)
+        if is_unity_object(self.schema, full, ctx):
+            return self.object_ref(v, simple)
         if isinstance(v, dict) and enum is not None and enum.kind in ("class", "struct"):
             obj = self.obj(full, v, with_type=boxed)
             return obj
@@ -403,39 +430,48 @@ class Builder:
         if isinstance(v, dict):
             src = v
         elif isinstance(v, (list, tuple)):
+            if len(v) > len(comps):
+                raise BuildError(f"{simple} accepts at most {len(comps)} components")
             src = dict(zip(comps, v))
         else:
             raise BuildError(f"expected a {simple} as [..] or {{..}}, got {v!r}")
-        return {c: float(src[c]) for c in comps if c in src and float(src[c]) != 0.0}
+        scalar = "int" if simple.endswith("Int") else "float"
+        return {c: x for c in comps if c in src and (x := number(src[c], scalar)) != 0}
 
-    def _is_unity_object(self, full: str, ctx) -> bool:
-        if full.split(".")[-1] in UNITY_OBJECT_BASES:
-            return True
-        decl = self.schema.find(full)
-        if decl is None:
-            return False
-        return any(
-            any(re.sub(r"<.*>", "", b).split(".")[-1] in UNITY_OBJECT_BASES for b in c.bases)
-            for c in self.schema.chain(decl)
-        )
-
-    def object_ref(self, v: Any) -> int:
-        from .container import ObjectRef
-
+    def object_ref(self, v: Any, expected: Optional[str] = None) -> int:
         if v is None:
             return 0
-        if isinstance(v, int):
-            return v
-        slot = self.ws.find(str(v))
+        if type(v) is int:
+            ref = self.g.ref(v)
+            if v == 0 and (ref is None or ref.is_null):
+                return 0
+            if ref is None:
+                raise BuildError(f"invalid object reference index {v}")
+            if expected not in SUBGRAPH_FIELDS.values():
+                return v
+            sub = self.ws.ref_graph(ref)
+            if sub is None:
+                raise BuildError(f"object reference {v} is not a graph asset")
+        else:
+            if not isinstance(v, str) or not v.strip():
+                raise BuildError("expected a graph name or a reference index")
+            if expected not in (None, "Object", "ScriptableObject") and expected not in SUBGRAPH_FIELDS.values():
+                raise BuildError(f"{expected} needs a reference index; only graph assets can be given by name")
+            sub = self.ws.graph(v)
+        slot = sub.loaded.slot
         if slot.bound:
             raise BuildError(f"{v!r} is a bound graph and cannot be referenced as an asset")
+        if expected in SUBGRAPH_FIELDS.values() and expected != "Graph" and simple_name(sub.type) != expected:
+            raise BuildError(f"{sub.name} is a {simple_name(sub.type)}, expected {expected}")
         guid = self.ws.project.path_to_guid(slot.path)
         if not guid:
-            raise BuildError(f"no .meta/guid for {slot.path}")
-        return self.g.ref_index(ObjectRef(11400000, guid, 2))
+            raise BuildError(f"no unique .meta/guid for {slot.path}")
+        return self.g.ref_index(ObjectRef(int(slot.anchor or 11400000), guid, 2))
 
     def mapping(self, sub_graph, mapping: Dict[str, Any]) -> list:
         """``{"SubVar": "<-$Parent" | "->$Parent" | "<->$Parent" | literal}`` -> ``_variablesMap``."""
+        if not isinstance(mapping, dict):
+            raise BuildError("map must be an object keyed by subgraph variable names")
         sub = sub_graph if isinstance(sub_graph, Graph) else self.ws.graph(str(sub_graph))
         out = []
         for sub_name, spec in mapping.items():
@@ -627,8 +663,6 @@ class Builder:
 
     def _arg_fits(self, arg: Any, ptype: str, ctx, exact: bool = False) -> bool:
         if isinstance(arg, str) and arg.startswith("$"):
-            from .owners import find_external_var
-
             var = self.g.var_by_name(arg[1:]) or find_external_var(self.ws, self.g, arg[1:])
             vt = variable_value_type(var) if var else None
             if vt is None:
@@ -648,12 +682,14 @@ class Builder:
     # ------------------------------------------------------------------ blackboard
 
     def new_variable(self, name: str, type_text: str, value: Any = None, public: bool = False) -> dict:
+        if not isinstance(name, str) or not name.strip():
+            raise BuildError("expected a non-empty variable name")
         full = self.user_type(type_text)
         qualified = self.types.assembly_qualified(full)
         var: Dict[str, Any] = {}
         if value is not None:
             lit = self.literal(value, full, None)
-            if not _is_default(lit):
+            if not is_default(lit):
                 var["_value"] = lit
         var["_name"] = name
         var["_id"] = str(uuid.uuid4())
@@ -661,16 +697,6 @@ class Builder:
             var["_isPublic"] = True
         var["$type"] = f"NodeCanvas.Framework.Variable`1[[{qualified}]]"
         return var
-
-
-def _is_default(v: Any) -> bool:
-    if v is None or v is False:
-        return True
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0:
-        return True
-    if v == {}:
-        return True
-    return False
 
 
 def _split_generic(s: str) -> List[str]:

@@ -13,8 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List
 
-from .container import ObjectRef, _documents, _value_of
+from .container import ContainerError, ObjectRef, Slot, documents, value_of
 from .project import CONTAINER_SUFFIXES, Cache
+from .typedwalk import object_ref_usage
 
 _GUID_RE = re.compile(rb"[Gg][Uu][Ii][Dd]: ([0-9a-f]{32})")
 _FILE_ID_RE = re.compile(r"fileID: (-?\d+)")
@@ -71,111 +72,112 @@ def _object_of(ws, lines: List[str], doc, go_names: Dict[str, str]) -> str:
     start, end, cls, _ = doc
     if cls == "1001":
         return "PrefabInstance"
-    script = _value_of(lines, start, end, "m_Script") or ""
+    script = value_of(lines, start, end, "m_Script") or ""
     name = ""
     if "guid" in script:
         path = ws.ref_path(ObjectRef.parse(script))
         name = Path(path).stem if path else ""
     if not name:
-        name = (_value_of(lines, start, end, "m_EditorClassIdentifier") or "").split("::")[-1].split(".")[-1]
-    m = _FILE_ID_RE.search(_value_of(lines, start, end, "m_GameObject") or "")
+        name = (value_of(lines, start, end, "m_EditorClassIdentifier") or "").split("::")[-1].split(".")[-1]
+    m = _FILE_ID_RE.search(value_of(lines, start, end, "m_GameObject") or "")
     go = go_names.get(m.group(1), "") if m and m.group(1) != "0" else ""
     return f"{go} ({name})" if go and name else go or (f"({name})" if name else "")
 
 
-def _scan_file(ws, rel: str, text: str, guids: set) -> List[list]:
+def _used_assets(ws, slot: Slot) -> set:
+    """Which object-list entries have uses not already shown as parent edges?"""
+    graph = ws.try_load(slot)
+    if graph is None:
+        return set()
+    nested = {ref.guid for n in graph.nodes if (ref := graph.subgraph_ref(n)) is not None}
+    usage = object_ref_usage(ws, graph)
+    used = usage.indices
+    return {r.guid for i, r in enumerate(graph.refs) if r.guid not in nested and (usage.unsafe or i in used)}
+
+
+def _scan_file(ws, text: str, guids: set, slots: Dict[tuple, Slot]) -> List[list]:
     lines = text.split("\n")
-    docs = _documents(lines)
-    go_names = {fid: _value_of(lines, s, e, "m_Name") or "" for s, e, cls, fid in docs if cls == "1"}
+    docs = documents(lines)
+    go_names = {fid: value_of(lines, s, e, "m_Name") or "" for s, e, cls, fid in docs if cls == "1"}
     out = []
     for doc in docs:
-        start, end, _, _ = doc
+        start, end, _, anchor = doc
+        used = {}
         for i in range(start, end):
             m = _GUID_RE.search(lines[i].encode("utf-8", "replace"))
             if m is None or m.group(1).decode() not in guids:
                 continue
             guid = m.group(1).decode()
+            # Addressables store only m_AssetGUID. An ordinary PPtr also identifies a specific object.
+            file_id = _FILE_ID_RE.search(lines[i])
+            if file_id and ws.ref_slot(ObjectRef(int(file_id.group(1)), guid)) is None:
+                continue
             field = yaml_path(lines, i, start)
+            key = field.split(".")[-1]
+            if key in GRAPH_REF_LISTS:
+                slot = slots.get((anchor or None, key))
+                if slot is None:
+                    continue
+                if key not in used:
+                    used[key] = _used_assets(ws, slot)
+                if guid not in used[key]:
+                    continue
             if field.endswith("objectReference"):  # a prefab override names its property on the line above
-                prop = _value_of(lines, max(start, i - 2), i, "propertyPath")
+                prop = value_of(lines, max(start, i - 2), i, "propertyPath")
                 field = prop or field
-            out.append([guid, _object_of(ws, lines, doc, go_names), field])
+            out.append([guid, anchor, _object_of(ws, lines, doc, go_names), field])
     return out
 
 
 def graph_refs(ws) -> Dict[str, List[AssetRef]]:
-    """``graph guid -> references`` from every ``.asset`` / ``.prefab`` / ``.unity`` (computed once per run)."""
-    cached = getattr(ws, "_asset_refs", None)
-    if cached is not None:
-        return cached
-    paths = {ws.project.path_to_guid(s.path): s.path for s in ws.slots if not s.bound}
-    paths.pop(None, None)
+    """References by target path, excluding owner assignments and dedicated subgraph edges."""
+    assets = {s.path: s.anchor for s in ws.slots if not s.bound}
+    paths = {guid: path for guid, path in ws.project.guid_to_path.items() if path in assets}
     guids = set(paths)
-    digest = hashlib.sha1(",".join(sorted(guids)).encode()).hexdigest()[:12]
+    assignments = {
+        (o.path, o.anchor, o.graph.guid) for o in [*ws.owners.owners, *ws.owners.instances] if o.graph is not None
+    }
+    slots: Dict[str, Dict[tuple, Slot]] = {}
+    for slot in ws.slots:
+        slots.setdefault(slot.path, {})[(slot.anchor, slot.refs_key)] = slot
+    targets = sorted((guid, path, assets[path]) for guid, path in paths.items())
+    digest = hashlib.sha256((repr(targets) + ws.schema.source_stamp).encode()).hexdigest()
     cache = Cache(ws.project.root, "graph-refs")
     if cache.data.get(_CACHE_KEY) != digest:
         cache.data = {_CACHE_KEY: digest}
         cache.dirty = True
     out: Dict[str, List[AssetRef]] = {}
     seen = []
-    needles = [g.encode() for g in guids]
     for f in ws.project.iter_files(CONTAINER_SUFFIXES):
         rel = ws.project.rel(f)
         seen.append(rel)
-        st = f.stat()
-        hits = cache.get(rel, st)
-        if hits is None:
-            data = f.read_bytes()
-            hits = []
-            if any(n in data for n in needles):
-                hits = _scan_file(ws, rel, data.decode("utf-8", "replace").replace("\r\n", "\n"), guids)
-            cache.put(rel, st, hits)
-        for guid, obj, field in hits:
-            if paths.get(guid) != rel:  # a graph naming itself is not a use
-                out.setdefault(guid, []).append(AssetRef(rel, obj, field))
+        try:
+            st = f.stat()
+            hits = cache.get(rel, st)
+            if not isinstance(hits, list) or any(
+                not isinstance(row, list) or len(row) != 4 or not all(isinstance(v, str) for v in row) for row in hits
+            ):
+                data = f.read_bytes()
+                hits = []
+                if any(m.group(1).decode() in guids for m in _GUID_RE.finditer(data)):
+                    text = data.decode("utf-8", "replace").replace("\r\n", "\n")
+                    hits = _scan_file(ws, text, guids, slots.get(rel, {}))
+                cache.put(rel, st, hits)
+        except (ContainerError, OSError, ValueError) as error:
+            ws.record_problem(rel, error, "unreadable-file")
+            continue
+        for guid, anchor, obj, field in hits:
+            if field == "_graph" and (rel, anchor, guid) in assignments:
+                continue
+            target = paths.get(guid)
+            if target and target != rel:  # a graph naming itself is not a use
+                out.setdefault(target, []).append(AssetRef(rel, obj, field))
     cache.prune(seen + [_CACHE_KEY])
     cache.save()
-    ws._asset_refs = out
     return out
-
-
-def _used_in_graphs(ws, ref: AssetRef, guid: str) -> bool:
-    """An entry in another graph's object list counts only if that graph uses it for something other than a
-    subgraph (which `owners` shows as a parent): a stale entry is no use at all."""
-    from .model import NESTED_KEYS
-    from .typedwalk import object_ref_usage
-
-    for slot in ws.slots:
-        if slot.path != ref.path:
-            continue
-        g = ws.load(slot)
-        if any(
-            isinstance(n.get(k), dict) and (g.ref(n[k].get("_value")) or ObjectRef(0)).guid == guid
-            for n in g.nodes
-            for k in NESTED_KEYS
-        ):
-            continue  # shown as "subgraph of"
-        usage = object_ref_usage(ws, g)
-        used = {h[k] for h, k in usage.slots} | usage.maybe
-        if usage.unsafe or any(r.guid == guid and i in used for i, r in enumerate(g.refs)):
-            return True
-    return False
 
 
 def refs_to(ws, path: str) -> List[AssetRef]:
     """References to the graph asset at ``path`` that `owners` shows nowhere else."""
-    from .owners import index
 
-    guid = ws.project.path_to_guid(path)
-    idx = index(ws)
-    runs_it = {o.path for o in idx.owners if o.graph is not None and o.graph.guid == guid}
-    runs_it |= {i.path for i in idx.instances if i.graph is not None and i.graph.guid == guid}
-    out = []
-    for ref in graph_refs(ws).get(guid, []):
-        field = ref.field.split(".")[-1]
-        if field == "_graph" and ref.path in runs_it:
-            continue
-        if field in GRAPH_REF_LISTS and not _used_in_graphs(ws, ref, guid):
-            continue
-        out.append(ref)
-    return out
+    return ws.asset_refs.get(path, [])

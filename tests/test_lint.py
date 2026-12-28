@@ -22,6 +22,23 @@ def test_valid_graphs_are_clean(ncg):
     assert json.loads(out) == []
 
 
+def test_fsm_any_state_reaches_its_transitions_and_their_descendants(ncg, project):
+    ops = [
+        {"op": "add", "id": label, "node": {"$type": "ActionState", "_name": label}}
+        for label in ("respawn", "resume", "isolated")
+    ]
+    ops += [
+        {"op": "connect", "from": "2", "to": "respawn"},
+        {"op": "connect", "from": "respawn", "to": "resume"},
+        {"op": "connect", "from": "resume", "to": "respawn"},
+    ]
+    (project / "ops.json").write_text(json.dumps(ops))
+    assert ncg("apply", "Bot_FSM", project / "ops.json")[0] == 0
+    issues = json.loads(ncg("lint", "Bot_FSM", "--json")[1])
+    assert [i["at"] for i in issues if i["code"] == "unreachable"] == ["#5"]
+    assert "from any active state" in ncg("why", "Bot_FSM", "2")[1]
+
+
 def test_missing_member_is_an_error_when_the_chain_is_known(ncg, project):
     cs = project / "Assets/Game/Bot.cs"
     cs.write_text(cs.read_text().replace("public class Bot : MonoBehaviour", "public class Bot"))

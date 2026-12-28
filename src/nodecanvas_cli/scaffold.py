@@ -12,6 +12,9 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from .errors import NodeCanvasCliError
+from .storage import Change, commit
+
 KINDS = {
     "action": ("ActionTask", ["NodeCanvas.Framework", "ParadoxNotion.Design", "UnityEngine"]),
     "condition": ("ConditionTask", ["NodeCanvas.Framework", "ParadoxNotion.Design", "UnityEngine"]),
@@ -28,7 +31,7 @@ _NS_RE = re.compile(r"^\s*namespace\s+([\w.]+)", re.M)
 _FIELD_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*:\s*([^=\r\n]+?)\s*(?:=\s*(.*?))?\s*$")
 
 
-class ScaffoldError(Exception):
+class ScaffoldError(NodeCanvasCliError):
     pass
 
 
@@ -183,14 +186,10 @@ def cmd_scaffold(ws, a) -> int:
     root = ws.project.root
     if not re.match(r"^[A-Za-z_]\w*$", a.name):
         raise ScaffoldError(f"{a.name!r} is not a valid C# class name")
-    from .assets import _rel
-
-    d = Path(a.dir)
-    d = (d if d.is_absolute() else root / _rel(ws, a.dir)).resolve()
+    d = ws.project.resolve_path(a.dir).resolve()
     if root not in d.parents and d != root:
         raise ScaffoldError(f"{a.dir} is outside the Unity project")
-    rel_dir = d.relative_to(root).as_posix()
-    if not rel_dir.startswith(("Assets", "Packages")):
+    if d.relative_to(root).parts[:1] not in (("Assets",), ("Packages",)):
         raise ScaffoldError("the target folder must be inside Assets/ or Packages/")
     path = d / f"{a.name}.cs"
     if path.exists() and not a.force:
@@ -233,22 +232,11 @@ def cmd_scaffold(ws, a) -> int:
         print(text, end="")
         print(f"dry run: would write {ws.project.rel(path)}")
         return 0
-    d.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    original = path.read_bytes() if a.force and path.is_file() else None
+    commit([Change(path, text.encode(), original)])
     print(f"created {ws.project.rel(path)}" + (f" (namespace {namespace})" if namespace else ""))
     print(f"use it right away: `nodecanvas-cli types {a.name}`; Unity compiles it and creates the .meta on focus")
     return 0
-
-
-def _guard(fn):
-    def run(ws, a):
-        try:
-            return fn(ws, a)
-        except ScaffoldError as e:
-            print(f"error: {e}", file=sys.stderr)
-            return 1
-
-    return run
 
 
 def register(sub) -> None:
@@ -264,4 +252,4 @@ def register(sub) -> None:
     s.add_argument("--agent", help="agent type for ActionTask<T> / ConditionTask<T>")
     s.add_argument("--dry-run", action="store_true", help="print the file instead of writing it")
     s.add_argument("--force", action="store_true", help="overwrite an existing file / allow a duplicate type name")
-    s.set_defaults(func=_guard(cmd_scaffold))
+    s.set_defaults(func=cmd_scaffold)

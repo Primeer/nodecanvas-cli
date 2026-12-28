@@ -23,6 +23,40 @@ def _graph(project, name="Bot_BT"):
     return Workspace(project).graph(name)
 
 
+def test_stale_mapping_fix_rechecks_the_target_and_keeps_other_entries(ncg, project):
+    mappings = _graph(project).node("8")["_variablesMap"]
+    live = mappings[0]["_targetSubGraphVariableID"]
+    stale = "deadbeef-0000-0000-0000-0123456789ab"
+    path = project / "Assets/Graphs/Bot_BT.asset"
+    path.write_text(path.read_text().replace(live, stale))
+    issues = json.loads(ncg("lint", "Bot_BT", "--json")[1])
+    fix = next(i["fix"] for i in issues if i["code"] == "stale-mapping")
+    assert fix == {"op": "prune-mapping", "node": "8", "variableId": stale}
+    before = path.read_bytes()
+    assert _apply(ncg, project, "Bot_BT", [fix], "--dry-run")[0] == 0
+    assert path.read_bytes() == before
+    path.write_text(path.read_text().replace(stale, live))
+    code, _, err = _apply(ncg, project, "Bot_BT", [fix | {"variableId": live}])
+    assert code and "still declares" in err
+    assert _apply(ncg, project, "Bot_BT", [fix])[0] != 0
+    path.write_bytes(before)
+    assert _apply(ncg, project, "Bot_BT", [fix])[0] == 0
+    assert _graph(project).node("8")["_variablesMap"] == mappings[1:]
+
+
+def test_missing_variable_id_in_child_cannot_trigger_a_mapping_deletion(ncg, project):
+    live = _graph(project).node("8")["_variablesMap"][0]["_targetSubGraphVariableID"]
+    child = project / "Assets/Graphs/Sub_BT.asset"
+    child.write_text(child.read_text().replace(live, ""))
+    before = _text(project)
+    issues = json.loads(ncg("lint", "Bot_BT", "--json")[1])
+    assert any(i["code"] == "invalid-variable" for i in issues)
+    assert not any(i["code"] == "stale-mapping" for i in issues)
+    code, _, err = _apply(ncg, project, "Bot_BT", [{"op": "prune-mapping", "node": "8", "variableId": live}])
+    assert code != 0 and "cannot check mappings" in err
+    assert _text(project) == before
+
+
 def test_subgraph_set_leaves_no_trace_of_the_old_graph(ncg, project):
     old = _guid(project, "Sub_BT")
     assert old in _text(project)
@@ -175,3 +209,122 @@ def test_copied_object_variables_keep_their_object(ncg, project, command):
         name = "Fresh"
     g = _graph(project, name)
     assert g.ref(g.var_by_name("Tree")["_value"]).guid == _guid(project, "Patrol_BT")
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        {"op": "subgraph-set", "node": 8, "graph": "Bot_FSM"},
+        {"op": "subgraph-set", "node": 8, "graph": 17},
+        {"op": "subgraph-set", "node": 8, "graph": True},
+        {"op": "subgraph-set", "node": 8, "graph": False},
+        {"op": "subgraph-set", "node": 8},
+        {"op": "subgraph-set", "node": 8, "graph": "Sub_BT", "field": "_name"},
+        {"op": "subgraph-set", "node": 0, "graph": "Sub_BT", "field": "_name"},
+        {"op": "map", "node": 8, "map": []},
+        {"op": "add", "parent": "0", "node": {"$type": "SubTree", "_subTree": "Bot_FSM"}},
+        {"op": "add", "parent": "0", "node": {"$type": "NodeCanvas.DialogueTrees.StatementNode"}},
+        {"op": "set", "node": 5, "path": "_action", "value": {"$type": "NodeCanvas.Tasks.Conditions.CheckBoolean"}},
+        {"op": "set", "node": 5, "path": "_action", "value": {"check": "Bot.IsDead"}},
+    ],
+)
+def test_invalid_assignment_refused_even_when_forced(ncg, project, op):
+    before = _text(project)
+    code, _, err = _apply(ncg, project, "Bot_BT", [op], "--force")
+    assert code == 1 and "error:" in err
+    assert _text(project) == before
+
+
+def test_reference_uses_actual_main_file_id(ncg, project):
+    path = project / "Assets/Graphs/Patrol_BT.asset"
+    path.write_text(path.read_text().replace("&11400000", "&11400123"))
+    code, _, err = _apply(ncg, project, "Bot_BT", [{"op": "subgraph-set", "node": 8, "graph": "Patrol_BT"}])
+    assert code == 0, err
+    g = _graph(project)
+    assert g.subgraph_ref(g.nodes[8]).file_id == 11400123
+
+
+def test_preserve_used_null_slot_while_pruning(project):
+    from nodecanvas_cli.container import ObjectRef
+    from nodecanvas_cli.typedwalk import prune_refs
+    from nodecanvas_cli.workspace import Workspace
+
+    ws = Workspace(project)
+    g = ws.graph("Sub_BT")
+    g.refs.clear()
+    assert g.ref_index(ObjectRef(0)) == 0 and len(g.refs) == 1
+    g.refs.extend([ObjectRef(11400000, "a" * 32, 2), ObjectRef(0)])
+    g.nodes[0]["_mystery"] = 2
+    assert [ref.guid for ref in prune_refs(ws, g)] == ["a" * 32]
+    assert len(g.refs) == 3 and g.refs[2].is_null
+    assert g.ref_index(ObjectRef(11400000, "b" * 32, 2)) == 3
+
+
+def test_duplicate_guid_cannot_redirect_a_graph_reference(ncg, project):
+    from nodecanvas_cli.project import Project
+
+    meta = project / "Assets/Graphs/Patrol_BT.asset.meta"
+    meta.write_text((project / "Assets/Graphs/Sub_BT.asset.meta").read_text())
+    guid = _guid(project, "Sub_BT")
+    assert guid not in Project(project).guid_to_path
+    issues = json.loads(ncg("lint", "--json")[1])
+    assert any(i["code"] == "duplicate-guid" and guid in i["message"] for i in issues)
+    before = _text(project)
+    code, _, err = _apply(ncg, project, "Bot_BT", [{"op": "subgraph-set", "node": 8, "graph": "Patrol_BT"}])
+    assert code == 1 and "unique" in err
+    assert _text(project) == before
+
+
+def test_missing_main_file_id_is_not_a_valid_subgraph(ncg, project):
+    path = project / "Assets/Graphs/Sub_BT.asset"
+    path.write_text(path.read_text().replace("&11400000", "&11400123"))
+    code, out, _ = ncg("lint", "Bot_BT", "--json")
+    assert code == 1 and any(i["code"] == "missing-subgraph" for i in json.loads(out))
+
+
+def test_unknown_field_cannot_silently_retarget_an_object(ncg, project):
+    from nodecanvas_cli.workspace import Workspace
+
+    ws = Workspace(project)
+    g = ws.graph("Bot_BT")
+    g.nodes[4]["_custom"] = {"$type": "Example.Unknown", "data": 1}
+    ws.save(g)
+    before = _text(project)
+    code, _, err = ncg("extract", "Bot_BT", "4", "Assets/Unsafe.asset", "--force")
+    assert code == 1 and "possible object reference 1" in err
+    assert before == _text(project) and not (project / "Assets/Unsafe.asset").exists()
+
+
+def test_reference_compaction_keeps_decimal_strings_and_clears_stale_zero(project):
+    from nodecanvas_cli.container import ObjectRef
+    from nodecanvas_cli.typedwalk import prune_refs
+    from nodecanvas_cli.workspace import Workspace
+
+    ws = Workspace(project)
+    g = ws.graph("Bot_BT")
+    node = g.node(8)
+    sub = g.subgraph_ref(node)
+    other = ObjectRef(11400000, "a" * 32, 2)
+    g.refs[:] = [other, ObjectRef(42), sub]
+    node["_subTree"]["_value"] = "2"
+    assert [ref.file_id for ref in prune_refs(ws, g)] == [11400000, 42]
+    assert g.refs == [ObjectRef(0), sub]
+    assert node["_subTree"]["_value"] == "1"
+    ws.save(g)
+    restored = Workspace(project).graph("Bot_BT")
+    assert restored.subgraph_ref(restored.node(8)) == sub
+
+
+def test_explicit_zero_reference_survives_reassigning_same_asset(ncg, project):
+    from nodecanvas_cli.workspace import Workspace
+
+    ws = Workspace(project)
+    g = ws.graph("Bot_BT")
+    sub = g.subgraph_ref(g.node(8))
+    g.refs[:] = [sub]
+    g.node(8)["_subTree"]["_value"] = 0
+    ws.save(g)
+    code, _, err = _apply(ncg, project, "Bot_BT", [{"op": "subgraph-set", "node": 8, "graph": "Sub_BT"}])
+    assert code == 0, err
+    restored = Workspace(project).graph("Bot_BT")
+    assert restored.subgraph_ref(restored.node(8)) == sub

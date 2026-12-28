@@ -7,13 +7,16 @@ serialized fields, their defaults, enums, display names. Files are located throu
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
+from . import fsjson
+from .builtin import BUILTIN_FILE, STUBS, UNITY_BASES
 from .csharp import ClassDecl, FieldDecl, scan
-from .project import Cache, Project
+from .project import Cache, Project, file_stamp
 
 DECL_FORMAT = 7
 _DECL_NAMES_RE = re.compile(rb"\b(?:class|struct|enum|interface|record)\s+@?(\w+)")
@@ -49,13 +52,27 @@ def _type_key(type_name: str) -> str:
     return t
 
 
+def _arity(key: str) -> Optional[int]:
+    """Number of CLR type parameters, or None for a malformed type suffix."""
+    _, marker, count = key.partition("`")
+    if not marker:
+        return 0
+    if not count.isascii() or not count.isdecimal():
+        return None
+    try:
+        return int(count)
+    except ValueError:  # digit limit on unusually large, damaged inputs
+        return None
+
+
 def generic_args(type_name: str) -> List[str]:
     """``List`1[[Ns.Pawn, Asm, ...]]`` -> ``["Ns.Pawn"]`` (assembly qualifiers dropped, nesting kept)."""
     i = type_name.find("[")
     if i < 0 or "`" not in type_name[:i]:
         return []
     body = type_name[i + 1 : type_name.rfind("]")]
-    args, depth, cur = [], 0, []
+    args, depth = [], 0
+    cur: List[str] = []
     for ch in body:
         if ch == "[":
             depth += 1
@@ -74,7 +91,7 @@ def generic_args(type_name: str) -> List[str]:
 
 def variable_value_type(var: dict) -> Optional[str]:
     """Value type stored in a blackboard Variable<T>, including recoverable wrappers."""
-    wrapper = var.get("$type", "")
+    wrapper = fsjson.type_name(var)
     if "MissingVariableType" in wrapper:
         wrapper = var.get("_missingType", "")
     args = generic_args(wrapper)
@@ -136,6 +153,7 @@ def short_generic(type_name: str) -> str:
 class Schema:
     def __init__(self, project: Project):
         self.project = project
+        self._source_stamp = ""
         self._names: Optional[Dict[str, List[str]]] = None
         self._scanned: Dict[str, List[ClassDecl]] = {}
         self._by_full: Dict[str, ClassDecl] = {}
@@ -143,7 +161,6 @@ class Schema:
         self._decl_cache = Cache(project.root, f"csharp-decls-v{DECL_FORMAT}")
         self._builtin_full: Dict[str, ClassDecl] = {}
         self._builtin_simple: Dict[str, List[ClassDecl]] = {}
-        from .builtin import BUILTIN_FILE, STUBS
 
         for d in scan(STUBS, BUILTIN_FILE):
             self._builtin_full[d.full_name] = d
@@ -173,24 +190,35 @@ class Schema:
                         yield p
 
     @property
+    def source_stamp(self) -> str:
+        """Revision of type declarations used by cached graph descriptions."""
+        if self._names is None:
+            _ = self.names
+        return self._source_stamp
+
+    @property
     def names(self) -> Dict[str, List[str]]:
         if self._names is None:
             names: Dict[str, List[str]] = {}
+            digest = hashlib.sha256()
             seen = []
             for p in self._source_files():
                 key = self.project.rel(p)
                 seen.append(key)
-                st = p.stat()
-                found = self._names_cache.get(key, st)
-                if found is None:
-                    try:
+                try:
+                    st = p.stat()
+                    found = self._names_cache.get(key, st)
+                    if not isinstance(found, list) or any(not isinstance(n, str) for n in found):
                         found = sorted({m.group(1).decode() for m in _DECL_NAMES_RE.finditer(p.read_bytes())})
-                    except OSError:
-                        found = []
-                    self._names_cache.put(key, st, found)
+                        self._names_cache.put(key, st, found)
+                except OSError as error:
+                    self.project.record_problem(key, error, "unreadable-source")
+                    continue
+                digest.update(repr((key, file_stamp(st))).encode())
                 for n in found:
                     names.setdefault(n, []).append(key)
             self._names_cache.prune(seen)
+            self._source_stamp = digest.hexdigest()
             self._names = names
         return self._names
 
@@ -202,13 +230,16 @@ class Schema:
         try:
             st = p.stat()
             cached = self._decl_cache.get(rel, st)
-            if cached is not None:
-                decls = [_decl_from_dict(d) for d in cached]
-            else:
+            if isinstance(cached, list):
+                try:
+                    decls = [_decl_from_dict(d) for d in cached]
+                except (KeyError, TypeError, ValueError):
+                    cached = None
+            if not isinstance(cached, list):
                 decls = scan(p.read_text(encoding="utf-8-sig", errors="replace"), rel)
                 self._decl_cache.put(rel, st, [asdict(d) for d in decls])
-        except OSError:
-            pass
+        except OSError as error:
+            self.project.record_problem(rel, error, "unreadable-source")
         self._scanned[rel] = decls
         for d in decls:
             self._register(d)
@@ -263,10 +294,12 @@ class Schema:
             return self._by_full[key]
         if key in self._builtin_full:
             return self._builtin_full[key]
-        arity = int(key.split("`")[1]) if "`" in key else None
+        arity = _arity(key)
+        if arity is None:
+            return None
         if "." in key or "+" in key:
             return None
-        cands = [c for c in cands if arity is None or c.arity == arity]
+        cands = [c for c in cands if "`" not in key or c.arity == arity]
         return cands[0] if len(cands) == 1 else None
 
     def lookup(self, text: str, arity: Optional[int] = None) -> List[ClassDecl]:
@@ -274,8 +307,11 @@ class Schema:
         ``Ns.Outer+Inner``. A qualifier must match whole namespace parts; an exact full name wins."""
         t = text.strip().replace("+", ".")
         if "`" in t:
-            t, _, n = t.partition("`")
-            arity = int(n.split("[")[0]) if arity is None else arity
+            count = _arity(t.split("[", 1)[0])
+            if count is None or (arity is not None and count != arity):
+                return []
+            t = t.split("`", 1)[0]
+            arity = count
 
         def dotted(c: ClassDecl) -> str:
             return c.full_name.split("`")[0].replace("+", ".")
@@ -334,7 +370,6 @@ class Schema:
 
     def resolve_base(self, decl: ClassDecl, base: str) -> Optional[ClassDecl]:
         """The declaration of one entry of ``decl``'s base list; ``None`` when it is outside the sources."""
-        from .builtin import BUILTIN_FILE
 
         bare = re.sub(r"<.*>", "", base).strip()
         name = bare.split(".")[-1]
@@ -382,7 +417,9 @@ class Schema:
         key = _type_key(t)
         args = generic_args(t)
         base = simple_name(key)
-        arity = int(key.split("`")[1]) if "`" in key else 0
+        arity = _arity(key)
+        if arity is None:
+            return t
         if key not in _NEVER_FULL:
             cands = [c for c in self._load_source_simple(base) if c.arity == arity]
             outside = key.startswith(("System.", "UnityEngine.")) and any(c.full_name != key for c in cands)
@@ -396,11 +433,12 @@ class Schema:
         return (bare_name(a), bare_name(b)) if da == db else (da, db)
 
     def chain(self, decl: ClassDecl) -> List[ClassDecl]:
-        out, cur, guard = [], decl, 0
-        while cur is not None and guard < 32:
+        cur: Optional[ClassDecl] = decl
+        out, seen = [], set()
+        while cur is not None and cur.full_name not in seen:
+            seen.add(cur.full_name)
             out.append(cur)
             cur = self.base_of(cur)
-            guard += 1
         return out
 
     def role(self, type_name: str) -> Optional[str]:
@@ -449,7 +487,11 @@ class Schema:
         name = re.sub(r"\?$", "", field_type).split(".")[-1]
         if not re.match(r"^\w+$", name):
             return None
-        ctxs = self.chain(context) if context else [None]
+        ctxs: Iterable[Optional[ClassDecl]]
+        if context:
+            ctxs = self.chain(context)
+        else:
+            ctxs = (None,)
         for ctx in ctxs:
             d = self.find_simple(name, ctx)
             if d is not None and d.kind == "enum":
@@ -527,7 +569,7 @@ class Schema:
             elif self.find(key) is None:
                 if not by_name:
                     return False
-                arity = int(key.split("`")[1]) if "`" in key else 0
+                arity = _arity(key)
                 cands = [c for c in self._load_simple(simple_name(key)) if c.arity == arity]
                 if not cands:
                     return False
@@ -545,9 +587,20 @@ class Schema:
                 return None
         return None
 
+    def connection_limits(self, type_name: str) -> Tuple[Optional[int], Optional[int]]:
+        """Return the declared input and output limits. Computed properties are unknown."""
+
+        def limit(prop: str) -> Optional[int]:
+            value = self.const_prop(type_name, prop)
+            try:
+                return int(value) if value is not None else None
+            except ValueError:
+                return None
+
+        return limit("maxInConnections"), limit("maxOutConnections")
+
     def chain_ends_in_unity(self, type_name: str) -> bool:
         """The source chain ends at a UnityEngine base whose public members nodecanvas-cli knows."""
-        from .builtin import UNITY_BASES
 
         decl = self.find(type_name)
         if decl is None:
@@ -569,16 +622,18 @@ class Schema:
         roles = set(roles)
         hints = ("Task", "Node", "BTComposite", "BTDecorator", "FSMState", "DTNode", "Nested")
         cache = Cache(self.project.root, "csharp-hints")
-        out, seen = [], []
+        out: List[ClassDecl] = []
+        seen = []
         for p in self._source_files():
             rel = self.project.rel(p)
             seen.append(rel)
             st = p.stat()
             has = cache.get(rel, st)
-            if has is None:
+            if not isinstance(has, bool):
                 try:
                     text = p.read_text(encoding="utf-8-sig", errors="replace")
-                except OSError:
+                except OSError as error:
+                    self.project.record_problem(rel, error, "unreadable-source")
                     continue
                 has = any(h in text for h in hints)
                 cache.put(rel, st, has)

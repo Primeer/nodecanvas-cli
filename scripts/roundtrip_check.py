@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Load and re-store every graph of a Unity project; report files that change."""
+"""Check byte-for-byte round trips in memory. Never write project files."""
 
 import pathlib
 import sys
@@ -12,19 +12,19 @@ proj = Project(find_project_root(pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 
 ok = total = 0
 for rel in proj.containers:
     f = UnityFile(proj.abs(rel), rel)
-    original = list(f.lines)
+    original = f.original
     slots = f.slots()
-    for slot in slots:
+    for slot in reversed(slots):
         total += 1
         g = f.load(slot)
         f.store(g)
-    if f.lines == original:
+    actual = f.to_bytes()
+    if actual == original:
         ok += len(slots)
     else:
-        for i, (a, b) in enumerate(zip(original, f.lines)):
-            if a != b:
-                print(rel, "line", i + 1, "\n O:", a[:150], "\n N:", b[:150])
-                break
-        else:
-            print(rel, "line count", len(original), len(f.lines))
+        offset = next((i for i, (a, b) in enumerate(zip(original, actual)) if a != b), min(len(original), len(actual)))
+        print(f"{rel}: first difference at byte {offset} (expected {len(original)} bytes, got {len(actual)})")
 print(f"{ok}/{total} graphs round-trip identically")
+for address, problem in proj.problems.items():
+    print(f"{address}: {problem.message}", file=sys.stderr)
+sys.exit(0 if ok == total and not proj.problems else 1)

@@ -34,6 +34,10 @@ nodecanvas-cli looks up the C# type of the field being written and converts:
 | `null` | anything | field reset (`{}` for parameters) |
 | `{"raw": <json>}` | anything | inserted verbatim |
 
+Graph names can be project-relative asset paths when multiple graphs share a name. The `node` command
+uses `{"raw": ...}` for values that have no lossless shorthand. A raw object index refers to the
+reference table of its own graph. Use `copy` for transfers between graphs.
+
 Type names may be short (`Wait`), display names (`Repeat` for `Repeater`), generic (`SetVariable<Pawn>`)
 or fully qualified. Unknown field names are rejected with the list of valid fields — use
 `nodecanvas-cli types <Type>` to see them with defaults and enum members.
@@ -73,7 +77,7 @@ Task specs accept `_isDisabled`, `_invert` (conditions) and `agent` (`"$Var"`, t
 |---|---|---|
 | `add` | `node`, `parent`?, `index`?, `id`?, `item`? | BT: `parent` required unless the graph is empty. `index` defaults to last. `item`: element for a child-synced list (e.g. a ProbabilitySelector weight, default `1`). |
 | `remove` | `node`, `recursive`? | Refuses nodes with children unless `recursive` (removes the subtree, keeping nodes that still have other parents). |
-| `move` | `node`, `parent`, `index`?, `from`? | Re-parent / reorder; keeps the connection's settings. Cycles are refused. |
+| `move` | `node`, `parent`, `index`?, `from`? | Re-parent or reorder while preserving connection settings. Specify `from` when several parents share the node. BT cycles are refused. |
 | `wrap` | `node`, `with`, `id`? | Inserts a decorator/composite between the node and its parent (works on the root). |
 | `unwrap` | `node` | Removes a node with one child, putting the child in its place. |
 | `replace` | `node`, `with` | Changes the node's type in place, keeping position, name and connections. |
@@ -92,6 +96,9 @@ Node specs for nested-graph nodes (SubTree, Sub BehaviourTree state, …) may ca
 syntax as the `map` operation; `nodecanvas-cli node` prints them that way.
 
 ## Field operations
+
+Use structure operations to change connections and node types. Even raw field edits protect
+FullSerializer metadata and connection endpoints. Operation aliases must be unique within the batch.
 
 | Op | Fields | Notes |
 |---|---|---|
@@ -116,7 +123,8 @@ Type names here and in `$type`, `call` and the like must identify one type. A sh
 
 | Op | Fields | Notes |
 |---|---|---|
-| `subgraph-set` | `node`, `graph`, `map`? | Points a SubTree / nested state at another graph asset. Without `map`, existing mappings move to the new graph's variables of the same name and type; the rest are removed, with a note. |
+| `prune-mapping` | `node`, `variableId` | Removes mappings to the exact missing variable ID reported by `lint` (`stale-mapping`). Refuses a live ID, an unresolvable or invalid child graph, or an ID with no mapping. Other entries keep their order. |
+| `subgraph-set` | `node`, `graph`, `map`? | Use an asset of the expected graph type, or `null` to clear it. Without `map`, existing mappings move to the new graph's variables of the same name and type; the rest are removed, with a note. |
 | `map` | `node`, `map` | Replaces the variable mapping: `{"SubVar": "<-$Parent"}` passes a value in, `"->$Parent"` reads it back after the subgraph runs, `"<->$Parent"` both; a literal passes a constant in. |
 | `map` | `node`, `"auto": true` | Adds mappings for the subgraph's public variables that are not mapped yet, to parent variables with the same name and type; direction from how the subgraph uses each (read → `<-`, written → `->`, both → `<->`). Prints what was mapped and skipped. |
 
@@ -163,12 +171,13 @@ Statements: `{"$type": "StatementNode", "_actorName": "Guard", "statement": {"_t
   from. `apply --positions` adds coordinates to the before/after diff; `show --positions` /
   `diff --positions` print them for the whole graph.
 - `nodecanvas-cli layout <graph> [--node N] [--dry-run]` tidies a whole tree. `--unity` takes exact sizes
-  from the open Editor (`.asset` graphs only) by drawing the graph in the NodeCanvas window: nothing is
-  saved in Unity, the window goes back to its graph or closes. It fails without an Editor, and a node the
-  Editor did not draw keeps its estimate (`sizes: unity 12, estimated 3`). `apply` never asks Unity, so an
-  edit gives the same result on any machine.
-- `nodecanvas-cli calibrate --unity [graph...]` prints how far estimates are from the Editor; `--write`
-  saves the fitted `layout.char_width`.
+  from the open Editor by drawing a temporary graph. Pass an owner address for a bound graph, and
+  open and save its scene first. Measurement restores the previous subgraph and selection or closes
+  the window it opened. It requires an Editor. Undrawn nodes keep estimates (`sizes: unity 12, estimated 3`).
+  `apply` always estimates sizes.
+- `nodecanvas-cli calibrate --unity [graph...]` compares estimates with measured sizes. With no addresses
+  it selects standalone assets. Explicit addresses can include bound graphs. `--write` saves the fitted
+  `layout.char_width`. A mismatch between Unity and the file's node count aborts the whole operation.
 - `nodecanvas-cli node <graph> <id>... --raw` always returns `{"<id>": {"node": ..., "out": [...]}}`.
 - Zero coordinates are omitted from `_position`, as FullSerializer does.
 - The values come from `nodecanvas-cli.json` in the Unity project root, if present:

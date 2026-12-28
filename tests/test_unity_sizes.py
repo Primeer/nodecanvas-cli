@@ -25,7 +25,9 @@ if "--file" not in argv:
     sys.exit(0)
 code = open(argv[argv.index("--file") + 1], encoding="utf-8").read()
 assert "nodecanvas_cli_sizes" in code
-paths = re.findall(r'"(Assets/[^"]+)"', code)
+target_line = next(line for line in code.splitlines() if line.startswith("var targets = "))
+targets = re.findall(r'new string\[\] \{{ "([^"]*)", "([^"]*)" \}}', target_line)
+paths = [p for p, _ in targets]
 open(os.environ["FAKE_UNITY_LOG"], "a").write(json.dumps(paths) + "\n")
 counts = json.loads(os.environ["FAKE_UNITY_NODES"])
 size = json.loads(os.environ.get("FAKE_UNITY_SIZE", "[400, 60]"))
@@ -33,10 +35,11 @@ if mode == "noapi":
     report = {{"nodecanvas_cli_sizes": 1, "error": "EditorWindow.RepaintImmediately is not available"}}
 else:
     graphs = []
-    for p in paths:
+    for p, anchor in targets:
         n = counts.get(p, 0)
         nodes = [None if mode == "undrawn" else size for _ in range(n)]
-        graphs.append({{"path": p, "status": "ok", "nodes": nodes}})
+        status = mode if mode in ("editor-dirty", "scene-not-open") else "ok"
+        graphs.append({{"path": p, "anchor": anchor, "status": status, "nodes": nodes}})
     report = {{"nodecanvas_cli_sizes": 1, "unity": "6000.2.8f1", "graphs": graphs}}
 print(json.dumps(json.dumps(report)))
 """
@@ -74,6 +77,10 @@ def test_layout_unity_uses_the_measured_sizes(ncg, project, fake_unity):
     # every node is 400 wide here, so leaves of one parent are 400 + 60 apart
     kids = [g.nid(k) for k in g.children(g.node("0"))]
     assert all(x[b] - x[a] >= 460 for a, b in zip(kids, kids[1:]))
+    before = (project / BOT).read_bytes()
+    code, out, err = ncg("layout", "Bot_BT", "--unity")
+    assert code == 0 and "no node moved" in out and "sizes: unity 10" in out, err
+    assert "saved" not in out and (project / BOT).read_bytes() == before
 
 
 def test_layout_unity_estimates_what_it_did_not_draw(ncg, project, fake_unity, monkeypatch):
@@ -87,8 +94,9 @@ def test_layout_unity_fails_without_an_editor_and_does_not_fall_back(ncg, projec
     monkeypatch.setenv("FAKE_UNITY_MODE", "down")
     asset = project / BOT
     before = asset.read_bytes()
-    code, out, err = ncg("layout", "Bot_BT", "--unity", "--timeout", "1")
+    code, out, err = ncg("layout", "Bot_BT", "--unity")
     assert code == 2 and "no Unity Editor" in err and "drop --unity" in err
+    assert "waiting" not in err
     assert "layout:" not in out and asset.read_bytes() == before
 
 
@@ -105,15 +113,34 @@ def test_layout_unity_refuses_a_graph_edited_in_the_editor(ncg, project, fake_un
     assert code == 1 and "Unity sees 3 nodes" in err and "the file has 10" in err
 
 
+def test_calibrate_rejects_a_partial_sample_before_writing(ncg, project, fake_unity, monkeypatch):
+    monkeypatch.setenv("FAKE_UNITY_NODES", json.dumps({BOT: 10, "Assets/Prefabs/Sentry.prefab": 1}))
+    code, _, err = ncg("calibrate", "--unity", "Bot_BT", "Sentry", "--write")
+    assert code == 1 and "Unity sees 1 node" in err and "Sentry.prefab" in err
+    assert not (project / "nodecanvas-cli.json").exists()
+
+
 def test_layout_unity_reports_an_old_editor(ncg, project, fake_unity, monkeypatch):
     monkeypatch.setenv("FAKE_UNITY_MODE", "noapi")
     code, _, err = ncg("layout", "Bot_BT", "--unity")
     assert code == 1 and "RepaintImmediately" in err
 
 
-def test_layout_unity_refuses_bound_graphs(ncg, project, fake_unity):
-    code, _, err = ncg("layout", "Sentry", "--unity")
-    assert code == 2 and ".asset graphs" in err
+def test_layout_unity_measures_bound_graph_by_owner(ncg, project, fake_unity, monkeypatch):
+    monkeypatch.setenv("FAKE_UNITY_NODES", json.dumps({"Assets/Prefabs/Sentry.prefab": 2}))
+    code, out, err = ncg("layout", "Sentry", "--unity", "--dry-run")
+    assert code == 0 and "sizes: unity 2" in out, err
+    assert "measured 2 nodes" in ncg("calibrate", "--unity", "Sentry")[1]
+
+
+@pytest.mark.parametrize("status,message", [("editor-dirty", "unsaved"), ("scene-not-open", "open the scene")])
+def test_measurement_conflicts_do_not_write(ncg, project, fake_unity, monkeypatch, status, message):
+    monkeypatch.setenv("FAKE_UNITY_MODE", status)
+    before = (project / BOT).read_bytes()
+    code, _, err = ncg("layout", "Bot_BT", "--unity")
+    assert code == 1 and message in err and (project / BOT).read_bytes() == before
+    assert ncg("calibrate", "Bot_BT", "--unity", "--write")[0] == 1
+    assert not (project / "nodecanvas-cli.json").exists()
 
 
 def test_layout_unity_needs_content_sizing(ncg, project, fake_unity):
@@ -162,6 +189,22 @@ def test_calibrate_reports_nothing_drawn(ncg, project, fake_unity, monkeypatch):
 def test_snippet_lists_the_targets():
     from nodecanvas_cli.unity_sizes import build_snippet
 
-    code = build_snippet(["Assets/A.asset", "Assets/B.asset"])
-    assert 'new string[] { "Assets/A.asset", "Assets/B.asset" }' in code
+    code = build_snippet([("Assets/A.asset", ""), ("Assets/B.prefab", "4"), ("Assets/B.prefab", "-7")])
+    assert 'new string[] { "Assets/A.asset", "" }' in code
+    assert 'new string[] { "Assets/B.prefab", "4" }, new string[] { "Assets/B.prefab", "-7" }' in code
     assert "/*TARGETS*/" not in code and "ForceUpdate" not in code and "SaveAssets" not in code
+
+
+@pytest.mark.parametrize("bad", [[0, 1], [-2, 30], [100], ["x", 10], [True, 30], [float("nan"), 30]])
+def test_invalid_measurements_never_write(ncg, project, fake_unity, monkeypatch, bad):
+    monkeypatch.setenv("FAKE_UNITY_SIZE", json.dumps(bad))
+    before = (project / BOT).read_bytes()
+    code, _, err = ncg("layout", "Bot_BT", "--unity")
+    assert code == 1 and "size" in err and (project / BOT).read_bytes() == before
+
+
+def test_calibrate_filters_default_selection_by_kind(ncg, fake_unity, monkeypatch):
+    monkeypatch.setenv("FAKE_UNITY_NODES", json.dumps({"Assets/Graphs/Bot_FSM.asset": 3}))
+    code, _, err = ncg("calibrate", "--unity", "--kind", "fsm")
+    assert code == 0, err
+    assert json.loads(fake_unity.read_text().splitlines()[0]) == ["Assets/Graphs/Bot_FSM.asset"]

@@ -1,0 +1,13 @@
+Func<string, string> q = s => {
+    if (s == null) return "null";
+    var sb = new System.Text.StringBuilder("\"");
+    foreach (var ch in s) {
+        if (ch == '"' || ch == '\\') sb.Append('\\').Append(ch);
+        else if (ch == '\n') sb.Append("\\n");
+        else if (ch == '\r') sb.Append("\\r");
+        else if (ch == '\t') sb.Append("\\t");
+        else if (ch < ' ') sb.Append("\\u").Append(((int)ch).ToString("x4"));
+        else sb.Append(ch);
+    }
+    return sb.Append('"').ToString();
+};

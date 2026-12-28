@@ -17,11 +17,21 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
-from .container import ObjectRef
+from . import fsjson
+from .container import ObjectRef, reference_index
 from .csharp import ClassDecl
-from .model import NESTED_KEYS, Graph
-from .render import UNITY_OBJECT_BASES, _bb_inner
+from .model import Graph, walk
 from .schema import bare_name, generic_args, generic_text_args, simple_name
+from .serialized import (
+    NESTED_KEYS,
+    TARGET_VARIABLE_ID,
+    VALUE,
+    VARIABLE_MAP,
+    bb_inner,
+    element_type,
+    is_parameter,
+    is_unity_object,
+)
 from .typenames import ALIASES
 from .typerel import UNITY_VALUE_TYPES
 
@@ -39,11 +49,9 @@ WRITE_FIELDS = {
     "savePositionAs",
     "saveTo",
 }
-_PARAM_TYPES = ("BBParameter", "BBObjectParameter", "BBMappingParameter", "TaskAgentParameter")
 _CLR_PRIMITIVES = set(ALIASES.values())
 # Top-level graph fields that never hold object references.
 _NO_REFS = {"type", "nodes", "connections", "canvasGroups", "localBlackboard", "translation", "zoomFactor", "comments"}
-_SKIP_KEYS = {"$type", "$id", "$version", "$ref"}
 
 
 def is_write_field(key: Any, owner_type: str) -> bool:
@@ -67,6 +75,10 @@ class Usage(NamedTuple):
     maybe: Set[int]
     unsafe: bool  # something could not be read at all: treat every index as used
 
+    @property
+    def indices(self) -> Set[int]:
+        return {int(holder[key]) for holder, key in self.slots} | self.maybe
+
 
 class _Walker:
     def __init__(self, ws):
@@ -79,18 +91,6 @@ class _Walker:
         self._envs: Dict[str, Dict[str, Dict[str, str]]] = {}
 
     # ------------------------------------------------------------------ types
-
-    def _is_object(self, t: Optional[str], ctx: Optional[ClassDecl]) -> bool:
-        if not t or "<" in t or "`" in t or t.endswith("[]"):
-            return False
-        name = t.split(".")[-1]
-        if name in UNITY_OBJECT_BASES:
-            return True
-        decl = self.schema.find(t) or self.schema.find_simple(name, ctx)
-        return decl is not None and any(
-            any(re.sub(r"<.*>", "", b).split(".")[-1] in UNITY_OBJECT_BASES for b in c.bases)
-            for c in self.schema.chain(decl)
-        )
 
     def _is_plain(self, t: Optional[str], ctx: Optional[ClassDecl]) -> bool:
         """Types whose ints are plain numbers: primitives and enums."""
@@ -139,8 +139,8 @@ class _Walker:
     def _expected(self, v: dict, t: Optional[str], ctx: Optional[ClassDecl]) -> Optional[str]:
         if v.get("_type"):
             return bare_name(v["_type"])
-        boxed = generic_args(v.get("$type") or "")
-        inner = boxed[0] if boxed and "BBParameter" in v.get("$type", "") else _bb_inner(t)
+        boxed = generic_args(fsjson.type_name(v))
+        inner = boxed[0] if boxed and "BBParameter" in fsjson.type_name(v) else bb_inner(t)
         if not inner:
             return None
         if "`" in inner or "." in inner.split("<")[0]:
@@ -161,41 +161,35 @@ class _Walker:
         path: Tuple,
         owner_type: str,
     ) -> None:
-        if v is None or isinstance(v, (bool, float, str)):
+        if v is None or isinstance(v, (bool, float)):
             return
-        if isinstance(v, int):
-            if self._is_object(t, ctx):
+        if isinstance(v, (int, str)):
+            if reference_index(v) is not None and is_unity_object(self.schema, t, ctx):
                 self.slots[(id(holder), key)] = (holder, key)
-            elif not self._is_plain(t, ctx):
+            elif isinstance(v, int) and not self._is_plain(t, ctx):
                 self.maybe.add(v)
             return
         if isinstance(v, list):
-            et = _element(t)
+            et = element_type(t)
             for i, x in enumerate(v):
                 self.visit(x, et, ctx, v, i, path + (i,), owner_type)
             return
-        if "$content" in v:
-            self.visit(v["$content"], v.get("$type") or t, ctx, v, "$content", path + ("$content",), owner_type)
+        if fsjson.CONTENT in v:
+            self.visit(
+                v[fsjson.CONTENT], v.get(fsjson.TYPE) or t, ctx, v, fsjson.CONTENT, path + (fsjson.CONTENT,), owner_type
+            )
             return
-        if self._is_param(v, t):
+        if is_parameter(v, t):
             expected = self._expected(v, t, ctx)
-            if v.get("_targetVariableID"):
+            if v.get(TARGET_VARIABLE_ID):
                 self.params.append(BoundParam(v, expected, key, path, owner_type))
-            if "_value" in v:
-                self.visit(v["_value"], expected, ctx, v, "_value", path + ("_value",), owner_type)
+            if VALUE in v:
+                self.visit(v[VALUE], expected, ctx, v, VALUE, path + (VALUE,), owner_type)
             return
         self._visit_object(v, t, ctx, path, owner_type)
 
-    @staticmethod
-    def _is_param(v: dict, t: Optional[str]) -> bool:
-        if "_targetVariableID" in v or "_targetSubGraphVariableID" in v:
-            return True
-        if (t or "").startswith(_PARAM_TYPES) or simple_name(v.get("$type") or "") in _PARAM_TYPES:
-            return True
-        return "$type" not in v and "_value" in v and set(v) <= {"_value", "_type", "_name"}
-
     def _visit_object(self, v: dict, t: Optional[str], ctx: Optional[ClassDecl], path: Tuple, owner_type: str) -> None:
-        dt = v.get("$type") or t
+        dt = v.get(fsjson.TYPE) or t
         if dt and simple_name(dt) in UNITY_VALUE_TYPES:
             return
         decl = self.schema.find(dt) if dt else None
@@ -205,16 +199,16 @@ class _Walker:
         envs: Dict[str, Dict[str, str]] = {}
         if decl is not None:
             fields = {n: (f, c) for n, f, c in self.schema.ordered_fields(decl.full_name)}
-            envs = self._generic_env(decl, v.get("$type") or decl.full_name)
-        own_type = v.get("$type") or owner_type
+            envs = self._generic_env(decl, v.get(fsjson.TYPE) or decl.full_name)
+        own_type = v.get(fsjson.TYPE) or owner_type
         for k, x in v.items():
-            if k in _SKIP_KEYS:
+            if k in fsjson.METADATA:
                 continue
             if k == "_recoveryState":
                 self._recovery(x)
                 continue
-            if k in NESTED_KEYS and isinstance(x, dict) and isinstance(x.get("_value"), int):
-                self.slots[(id(x), "_value")] = (x, "_value")
+            if k in NESTED_KEYS and isinstance(x, dict) and reference_index(x.get(VALUE)) is not None:
+                self.slots[(id(x), VALUE)] = (x, VALUE)
                 continue
             f = fields.get(k)
             if f is not None:
@@ -229,7 +223,7 @@ class _Walker:
             return
         try:
             data = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             self.unsafe = True
             return
         stack = [data]
@@ -244,54 +238,46 @@ class _Walker:
 
     def variable(self, var: dict) -> None:
         self._recovery(var.get("_recoveryState"))
-        if "_value" in var:
-            args = generic_args(var.get("$type", ""))
+        if VALUE in var:
+            args = generic_args(fsjson.type_name(var))
             inner = bare_name(args[0]) if args else None
-            self.visit(var["_value"], inner, None, var, "_value", ("_value",), var.get("$type", ""))
-
-
-def _element(t: Optional[str]) -> Optional[str]:
-    if not t:
-        return None
-    m = re.match(r"^(?:List|IList|IEnumerable)<(.+)>$", t)
-    if m:
-        return m.group(1)
-    if t.endswith("[]"):
-        return t[:-2]
-    if t.startswith(("System.Collections.Generic.List`", "System.Collections.Generic.IList`")):
-        args = generic_args(t)
-        return bare_name(args[0]) if args else None
-    return None
+            self.visit(var[VALUE], inner, None, var, VALUE, (VALUE,), fsjson.type_name(var))
 
 
 # ---------------------------------------------------------------------------- queries
 
 
-def node_ref_slots(ws, node: dict) -> List[Tuple[Any, Any]]:
-    """``(holder, key)`` of every int in a node or connection that indexes the graph's ``_objectReferences``."""
+def fragment_ref_usage(ws, obj: dict, *, variable: bool = False) -> Usage:
+    """Find both known and possible object indices before moving a fragment to another graph."""
     w = _Walker(ws)
-    w.visit(node, None, None, None, None, (), node.get("$type", ""))
-    return list(w.slots.values())
+    if variable:
+        w.variable(obj)
+    else:
+        w.visit(obj, None, None, None, None, (), fsjson.type_name(obj))
+    return Usage(list(w.slots.values()), w.maybe, w.unsafe)
+
+
+def node_ref_slots(ws, node: dict) -> List[Tuple[Any, Any]]:
+    """Known reference slots in a node or connection."""
+    return fragment_ref_usage(ws, node).slots
 
 
 def variable_ref_slots(ws, var: dict) -> List[Tuple[Any, Any]]:
     """The same for the value of a blackboard variable."""
-    w = _Walker(ws)
-    w.variable(var)
-    return list(w.slots.values())
+    return fragment_ref_usage(ws, var, variable=True).slots
 
 
 def bound_params(ws, owner: dict) -> List[BoundParam]:
     """Parameters bound to a variable inside a node or connection, with the type each expects."""
     w = _Walker(ws)
-    w.visit(owner, None, None, None, None, (), owner.get("$type", ""))
+    w.visit(owner, None, None, None, None, (), fsjson.type_name(owner))
     return w.params
 
 
 def object_ref_usage(ws, g: Graph) -> Usage:
     w = _Walker(ws)
     for owner in list(g.nodes) + list(g.connections):
-        w.visit(owner, None, None, None, None, (), owner.get("$type", ""))
+        w.visit(owner, None, None, None, None, (), fsjson.type_name(owner))
     for var in g.variables.values():
         w.variable(var)
     for k, v in g.data.items():
@@ -305,7 +291,7 @@ def stale_refs(ws, g: Graph, usage: Optional[Usage] = None) -> List[int]:
     usage = usage or object_ref_usage(ws, g)
     if usage.unsafe:
         return []
-    used = {h[k] for h, k in usage.slots} | usage.maybe
+    used = usage.indices
     return [i for i, r in enumerate(g.refs) if not r.is_null and i not in used]
 
 
@@ -320,18 +306,48 @@ def prune_refs(ws, g: Graph) -> List[ObjectRef]:
     if not stale:
         return []
     removed = [g.refs[i] for i in stale]
+    for i in stale:
+        g.refs[i] = ObjectRef(0)
+    used = usage.indices
     if usage.maybe:
-        for i in stale:
-            g.refs[i] = ObjectRef(0)
-        while g.refs and g.refs[-1].is_null:
+        while g.refs and g.refs[-1].is_null and len(g.refs) - 1 not in used:
             g.refs.pop()
         return removed
-    used = {h[k] for h, k in usage.slots}
     # index 0 stays: FullSerializer omits a field holding 0, so it has to mean "no object"
     keep = [i for i in range(len(g.refs)) if i == 0 or i in used]
     remap = {old: new for new, old in enumerate(keep)}
     new_refs = [g.refs[i] for i in keep]
     for h, k in usage.slots:
-        h[k] = remap.get(h[k], h[k])
-    g.refs[:] = [] if len(new_refs) == 1 and new_refs[0].is_null else new_refs
+        old = int(h[k])
+        if old in remap and remap[old] != old:
+            h[k] = str(remap[old]) if isinstance(h[k], str) else remap[old]
+    g.refs[:] = [] if len(new_refs) == 1 and new_refs[0].is_null and 0 not in used else new_refs
     return removed
+
+
+def used_variables(g: Graph, nodes: List[dict]) -> Dict[str, str]:
+    """``variable id -> "r" | "w" | "rw"`` for variables referenced by ``nodes``."""
+    out: Dict[str, str] = {}
+    for n in nodes:
+        for path, d in walk(n):
+            vid = d.get(TARGET_VARIABLE_ID)
+            if not vid or g.var_by_id(vid) is None:
+                continue
+            key = path[-1] if path else ""
+            owner_type = _owner_type(n, path)
+            if isinstance(key, int) and len(path) >= 2 and path[-2] == VARIABLE_MAP:
+                # The parent writes into the subgraph on entry and reads back on exit.
+                mode = ("r" if d.get("_canWrite") else "") + ("w" if d.get("_canRead") else "")
+            else:
+                mode = "w" if is_write_field(key, owner_type) else "r"
+            out[vid] = "".join(sorted(set(out.get(vid, "") + (mode or "r"))))
+    return out
+
+
+def _owner_type(node: dict, path: Tuple) -> str:
+    cur, t = node, fsjson.type_name(node)
+    for p in path[:-1]:
+        cur = cur[p]
+        if isinstance(cur, dict) and fsjson.TYPE in cur:
+            t = cur[fsjson.TYPE]
+    return t
